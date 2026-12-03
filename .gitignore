@@ -1,0 +1,31 @@
+# ---- Python ----
+__pycache__/
+*.py[cod]
+*.egg-info/
+
+# ---- 虚拟环境（916 MB，绝不入库）----
+.venv/
+venv/
+env/
+
+# ---- 模型权重（1.4 GB，超过 GitHub 100 MB 上限）----
+models/
+*.safetensors
+*.bin
+*.pt
+*.pth
+*.gguf
+
+# ---- 模型缓存 / pip 临时目录 ----
+.cache/
+pip-*/
+tmp*/
+torchinductor_*/
+
+# ---- 编辑器 ----
+.idea/
+*.code-workspace
+
+# ---- 系统文件 ----
+Thumbs.db
+.DS_Store
