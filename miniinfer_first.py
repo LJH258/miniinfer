@@ -3,7 +3,7 @@ import json
 import math
 import time
 from pathlib import Path
-
+from .cache import KVCache
 import torch
 import torch.nn.functional as F
 from safetensors.torch import load_file
@@ -89,7 +89,8 @@ def apply_rope(q, k, positions, head_dim: int, theta: float):
     k_out = k * cos + rotate_half(k) * sin
     return q_out,k_out
 
-def attention(h, sd, cfg, prefix, positions, B, L):
+def attention(h, sd, cfg, prefix, positions, B, L,
+              cache = None,layer_id = 0,start = 0):
     # 从config 里面取参数
     n_q = cfg["num_attention_heads"]    # q头
     n_kv = cfg["num_key_value_heads"]   # kv头
@@ -120,21 +121,34 @@ def attention(h, sd, cfg, prefix, positions, B, L):
     # 4：加位置信息
     q,k = apply_rope(q,k,positions,head_dim,theta)
 
-    # 5:GQA :kv各复制n_reps份
+    # 5: 读取缓存
+    if cache is not None:
+        cache.write(layer_id,start,k,v)     # 先写入这一次的缓存
+        k_all,v_all = cache.read(layer_id,start+L)
+    else:
+        k_all,v_all = k,v
+
+    # 6:GQA :kv各复制n_reps份
     n_reps = n_q // n_kv
     if n_reps > 1:
-        k = k.repeat_interleave(n_reps, dim=2)  #[B,L,n_q,head_dim]
-        v = v.repeat_interleave(n_reps, dim=2)  #[B,L,n_q,head_dim]
+        k_all = k_all.repeat_interleave(n_reps, dim=2)  #[B,L,n_q,head_dim]
+        v_all = v_all.repeat_interleave(n_reps, dim=2)  #[B,L,n_q,head_dim]
 
-    # 6：换轴
+    # 7：换轴
     q = q.transpose(1,2)    #[B,n_q,L,head_dim]
-    k = k.transpose(1,2)
-    v = v.transpose(1,2)
+    k_all = k_all.transpose(1,2)
+    v_all = v_all.transpose(1,2)
 
-    # 7. 打分 → 屏蔽 → softmax → 加权求和
-    out = F.scaled_dot_product_attention(q, k, v, is_causal=True)   # [B, n_q, L, head_dim]
+    # 8. 打分 → 屏蔽 → softmax → 加权求和
+    if cache is None:
+        out = F.scaled_dot_product_attention(q, k, v, is_causal=True)   # [B, n_q, L, head_dim]
+    else:
+        # 新路径 k和q不等长,需要手动构造mask
+        N = start + L
+        mask = torch.ones(L,N,dtype=torch.bool,device=q.device).tril(diagonal=start)
+        out = F.scaled_dot_product_attention(q, k, v,mask = mask)
 
-    # 8：合头 + 输出投影
+    # 9：合头 + 输出投影
     out = out.transpose(1,2).reshape(B,L,n_q*head_dim)
     out = out @ o_proj_weight.T     #[B,L,hidden]
     return out
@@ -169,7 +183,7 @@ def mlp(h, sd, cfg, prefix):
 
     return out
 
-def forward(input_ids, sd, cfg, positions, collect_layers=False):
+def forward(input_ids, sd, cfg, positions, collect_layers=False,cache=None,start=0):
     # 从配置中取出参数
     eps = cfg["rms_norm_eps"]
     n_layers = cfg["num_hidden_layers"]
@@ -186,7 +200,7 @@ def forward(input_ids, sd, cfg, positions, collect_layers=False):
     #   2.1:注意力子层 ：先归一化 -> Attention ——> 加回原来的h （残差连接）
         h = h + attention(
             rms_norm(h,sd[p + "input_layernorm.weight"],eps),
-            sd,cfg,p+"self_attn.",positions,B,L
+            sd,cfg,p+"self_attn.",positions,B,L,cache,i,start
         )
     #   2.2:MLP子层：先归一化->MLP -> 残差连接
         h = h + mlp(
@@ -196,9 +210,14 @@ def forward(input_ids, sd, cfg, positions, collect_layers=False):
         if collect_layers:
             layers_out.append(h)
 
-    # 3：final归一化
+    # 3:28层都写完了，才推进游标
+    if cache is not None:
+        cache.length = start + L
+
+    # 4：final归一化
     h = rms_norm(h,sd["model.norm.weight"],eps)
-    # 4：lm_head:把词表变成词表大小的打分
+
+    # 5：lm_head:把词表变成词表大小的打分
     # 先看 tie_word_embeddings：true 时没有独立的 lm_head 权重，直接复用词嵌入 有些模型最后的打分词表和之前的词嵌入表是一个东西
     if cfg.get("tie_word_embeddings",False):
         lm_w = embed_tokens_weight      # [vocab,hidden]
@@ -208,7 +227,13 @@ def forward(input_ids, sd, cfg, positions, collect_layers=False):
     return (logits,layers_out) if collect_layers else logits # 判断是否需要传出这个每一层的输出（作用是来检查）
 
 @torch.no_grad()
-def greedy_generate(model_dir, prompt, max_tokens=64, dtype=torch.float32):
+def greedy_generate(model_dir, prompt, max_tokens=64, dtype=torch.float32
+                    max_len = 2048,use_cache=True):
+    """
+    由每次都塞全量的ids 到区分prefill/decode
+    prefill：整段 prompt 一次算完 → 拿到第一个新 token
+    decode ：循环，每步只喂 1 个 token，位置用绝对值
+    """
     cfg = load_config(model_dir)
     sd = load_weights(model_dir, dtype)
     tok = AutoTokenizer.from_pretrained(model_dir)
@@ -218,30 +243,64 @@ def greedy_generate(model_dir, prompt, max_tokens=64, dtype=torch.float32):
     eos_ids = {cfg["eos_token_id"]} if isinstance(cfg["eos_token_id"], int) else set(cfg["eos_token_id"])
 
     t0 = time.time()
-    first_token_time = None
+    n_calls = 0     # 统计前向次数
 
-    for step in range(max_tokens):
-        # 无 cache：每步都把整段重算一遍（O(n^2)，但正确性优先）
-        positions = torch.arange(ids.shape[1])
-        logits = forward(ids, sd, cfg, positions)
-        next_id = logits[:, -1, :].argmax(dim=-1, keepdim=True)
-        ids = torch.cat([ids, next_id], dim=1)
+    if use_cache:
+        # 1：建缓存
+        cache = KVCache(
+            n_layers = cfg["num_hidden_layers"],
+            max_len = max_len,
+            n_kv_head = cfg["num_key_value_heads"],
+            head_dim = cfg["head_dim"],
+            dtype = dtype,
+        )
+        # 2: prefill阶段
+        logits = forward(ids,sd,cfg,torch.arange(prompt_len),collect_layers=True,cache=cache,start=0)
+        n_calls += 1
+        ttft = time.time() - t0
 
-        if first_token_time is None:
-            first_token_time = time.time() - t0
-        if next_id.item() in eos_ids:
-            break
+        # 3: 拿到第一个新token
+        cur = logits[:,-1,:].argmax(dim=-1,keepdim=True)    # logits[:,-1,:]拿到[1,151936] 再取最后一个维度里面最大的那个值 -> [1,1]
+        out_ids = [cur.item()]
 
+        # 4: decode 阶段，每步只算一个
+        for _ in range(max_tokens - 1):
+            if out_ids[-1] == eos_ids:
+                break
+            pos = cache.length
+            logits = forward(cur,sd,cfg,torch.tensor[pos],collect_layers=True,cache=cache,start=pos)
+            n_calls += 1
+            cur = logits[:,-1,:].argmax(dim=-1,keepdim=True)
+            out_ids.append(cur.item())
+
+        kv_mb = cache.nbytes() / 1024 / 1024 # 记录一下kvcache的大小
+    else:
+        out_ids = []
+        cur_ids = ids
+        for _ in range(max_tokens):
+            logits = forward(cur_ids,sd,cfg,torch.arange(cur_ids.shape[1]),collect_layers=True)
+            n_calls += 1
+            nxt = logit[:,-1,:].argmax(dim=-1,keepdim=True)
+            cur_ids = torch.cat([cur_ids,nxt],dim=1)
+            out_ids.append(nxt.item())
+            if out_ids[-1] == eos_ids:
+                break
+        ttft = None
+        kv_mb = 0.0
+        
     total = time.time() - t0
-    n_new = ids.shape[1] - prompt_len
-    text = tok.decode(ids[0, prompt_len:], skip_special_tokens=True)
+    text = tok.decode(out_ids, skip_special_tokens=True)
 
     print("\n" + "─" * 60)
     print(text)
     print("─" * 60)
-    print(f"prompt {prompt_len} tok | 生成 {n_new} tok | TTFT {first_token_time*1000:.1f} ms | "
-          f"总 {total*1000:.1f} ms | {n_new/total:.1f} tok/s")
-    return ids
+    tag = f"cache({kv_mb:.0f}MB)" if use_cache else "no-cache"
+    ttft_s = f"{ttft*1000:.1f}" if ttft is not None else "—"
+    print(f"[{tag}] prompt {prompt_len} tok | 生成 {len(out_ids)} tok | "
+          f"前向调用 {n_calls} 次 | TTFT {ttft_s} ms | "
+          f"总 {total*1000:.1f} ms | {len(out_ids)/total:.2f} tok/s")
+
+    return out_ids        
 
 def compare_with_hf(model_dir, prompt, max_tokens=32):
     import gc
