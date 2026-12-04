@@ -1,0 +1,133 @@
+import torch
+import torch.nn.functional as F
+
+from .ops import rms_norm, apply_rope
+from .loader import load_config, load_weights
+
+
+class Qwen3Attention:
+    def __init__(self, cfg, sd, layer_id):
+        p = f"model.layers.{layer_id}.self_attn."
+        self.layer_id = layer_id
+        self.n_q = cfg["num_attention_heads"]
+        self.n_kv = cfg["num_key_value_heads"]
+        self.head_dim = cfg["head_dim"]
+        self.eps = cfg["rms_norm_eps"]
+        self.theta = cfg["rope_theta"]
+
+        self.q_proj = sd[p + "q_proj.weight"]
+        self.k_proj = sd[p + "k_proj.weight"]
+        self.v_proj = sd[p + "v_proj.weight"]
+        self.o_proj = sd[p + "o_proj.weight"]
+        self.q_norm = sd[p + "q_norm.weight"]
+        self.k_norm = sd[p + "k_norm.weight"]
+
+    def forward(self, h, positions, cache=None, start=0):
+        B, L, _ = h.shape
+        nq, nkv, hd = self.n_q, self.n_kv, self.head_dim
+
+        q = (h @ self.q_proj.T).view(B, L, nq, hd)
+        k = (h @ self.k_proj.T).view(B, L, nkv, hd)
+        v = (h @ self.v_proj.T).view(B, L, nkv, hd)
+
+        q = rms_norm(q, self.q_norm, self.eps)
+        k = rms_norm(k, self.k_norm, self.eps)
+        q, k = apply_rope(q, k, positions, hd, self.theta)
+
+        if cache is not None:
+            cache.write(self.layer_id, start, k, v)
+            k_all, v_all = cache.read(self.layer_id, start + L)
+        else:
+            k_all, v_all = k, v
+
+        rep = nq // nkv
+        if rep > 1:
+            k_all = k_all.repeat_interleave(rep, dim=2)
+            v_all = v_all.repeat_interleave(rep, dim=2)
+
+        q = q.transpose(1, 2)
+        k_all = k_all.transpose(1, 2)
+        v_all = v_all.transpose(1, 2)
+
+        if cache is None:
+            out = F.scaled_dot_product_attention(q, k_all, v_all, is_causal=True)
+        else:
+            N = start + L
+            mask = torch.ones(L, N, dtype=torch.bool, device=q.device).tril(diagonal=start)
+            out = F.scaled_dot_product_attention(q, k_all, v_all, attn_mask=mask)
+
+        out = out.transpose(1, 2).reshape(B, L, nq * hd)
+        return out @ self.o_proj.T
+
+
+class Qwen3MLP:
+    def __init__(self, cfg, sd, layer_id):
+        p = f"model.layers.{layer_id}.mlp."
+        self.gate_proj = sd[p + "gate_proj.weight"]
+        self.up_proj = sd[p + "up_proj.weight"]
+        self.down_proj = sd[p + "down_proj.weight"]
+
+    def forward(self, h):
+        gate = F.silu(h @ self.gate_proj.T)
+        up = h @ self.up_proj.T
+        return (gate * up) @ self.down_proj.T
+
+
+class Qwen3DecoderLayer:
+    def __init__(self, cfg, sd, layer_id):
+        p = f"model.layers.{layer_id}."
+        self.eps = cfg["rms_norm_eps"]
+        self.input_norm = sd[p + "input_layernorm.weight"]
+        self.post_norm = sd[p + "post_attention_layernorm.weight"]
+        self.self_attn = Qwen3Attention(cfg, sd, layer_id)
+        self.mlp = Qwen3MLP(cfg, sd, layer_id)
+
+    def forward(self, h, positions, cache=None, start=0):
+        h = h + self.self_attn.forward(
+            rms_norm(h, self.input_norm, self.eps), positions, cache, start
+        )
+        h = h + self.mlp.forward(rms_norm(h, self.post_norm, self.eps))
+        return h
+
+
+class Qwen3Model:
+    def __init__(self, model_dir, dtype=torch.float32):
+        self.cfg = load_config(model_dir)
+        sd = load_weights(model_dir, dtype)
+        cfg = self.cfg
+
+        self.eps = cfg["rms_norm_eps"]
+        self.embed = sd["model.embed_tokens.weight"]
+        self.layers = [
+            Qwen3DecoderLayer(cfg, sd, i) for i in range(cfg["num_hidden_layers"])
+        ]
+        self.norm = sd["model.norm.weight"]
+
+        if cfg.get("tie_word_embeddings", False):
+            self.lm_head = self.embed          # 复用词嵌入，不单独占内存
+        else:
+            self.lm_head = sd["lm_head.weight"]
+
+    @property
+    def n_layers(self):
+        return len(self.layers)
+
+    @property
+    def n_kv_head(self):
+        return self.cfg["num_key_value_heads"]
+
+    @property
+    def head_dim(self):
+        return self.cfg["head_dim"]
+
+    def forward(self, input_ids, positions, cache=None, start=0):
+        h = self.embed[input_ids]
+        for layer in self.layers:
+            h = layer.forward(h, positions, cache, start)
+
+        # 28 层都写完了，才推进游标
+        if cache is not None:
+            cache.length = start + input_ids.shape[1]
+
+        h = rms_norm(h, self.norm, self.eps)
+        return h @ self.lm_head.T
