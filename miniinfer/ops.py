@@ -17,16 +17,19 @@ def apply_rope(q, k, positions, head_dim: int, theta: float):
     q: [B, L, n_q_head,  head_dim]
     k: [B, L, n_kv_head, head_dim]
     positions: [L]，当前这段 token 的【绝对位置】。无 cache 时就是 arange(L)。
+    实现了batch 的功能，要将这个positions变成：[B,L],如果还是[L],那会导致8个batch共用一个position
     """
-    assert positions.shape[0] == q.shape[1],"positions 长度必须等于 q 的序列长度"
+    positions = positions[None,:] if positions.dim() == 1 else positions 
+    assert positions.shape[-1] == q.shape[1],"positions 长度必须等于 q 的序列长度"
     dtype = q.dtype
     device = q.device
+    positions = positions.to(device)
 
     # 每个维度对应的角速度
     inv_freq = 1.0/(theta ** (torch.arange(0,head_dim,2,device=device).float()/head_dim))
 
     # 计算每个位置需要转多少弧度 位置×角速度
-    freqs = positions.to(device).float()[:,None] * inv_freq[None,:] # [L,head_dim/2]
+    freqs = positions.to(device).float()[...,None] * inv_freq[None,:] # [L,head_dim/2]
 
     # 复制一遍接在后面，拼成 head_dim 维
     emb = torch.cat([freqs,freqs],dim=-1) # [L,head_dim]
@@ -37,8 +40,8 @@ def apply_rope(q, k, positions, head_dim: int, theta: float):
     而最后的公式是：x' = x·cosθ - y·sinθ
                    y' = y·cosθ + x·sinθ  
     """
-    cos = emb.cos().to(dtype)[None,:,None,:]    # [1,L,1,head_dim]
-    sin = emb.sin().to(dtype)[None,:,None,:]
+    cos = emb.cos().to(dtype)[:,:,None,:]    # [1,L,1,head_dim]
+    sin = emb.sin().to(dtype)[:,:,None,:]
 
     # 把后半搬到前面并且取负
     """
