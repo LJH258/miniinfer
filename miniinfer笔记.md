@@ -291,7 +291,7 @@ if use_cache:
 
 第三阶段的事情主要是实现了Block_Manager 和 PagedCache
 
-BlockManager ：
+## BlockManager ：
 
 这个主要做两件事情：
 
@@ -299,7 +299,7 @@ BlockManager ：
 
 第二个就是做序列到块表的映射
 
-PagedCache：
+## PagedCache：
 
 分页缓存和原来的kvcache实现区别就是：
 
@@ -350,3 +350,6 @@ def advance_to(self,n):
 
 但是为什么要都实现了，这个就涉及到一个涉及思想的思路了，`advance_to` 的角色：**接口抽象**，两个 cache 都实现 `advance_to`，目的是让 forward 不用关心具体 cache 类型
 
+------
+
+最后再说一下那个关于这个的性能问题，具体性能不好测，因为其实如果你是单请求，你甚至不分页还更快，唯一测得一个性能就是显存的利用率，这个是比之前高了很多，这个也很好理解，之前给任何一个请求都是分一个max_len，现在按照你需要多少块我给你分，那就会利率用高一点。
