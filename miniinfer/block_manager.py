@@ -15,7 +15,7 @@ class BlockManager:
         self._free = list(range(num_blocks))    # 空闲块号链表
         self._used = set()                      # 已借出块号
         self._tables = {}                       # seq_id -> [block_id ...] 序列对应的块号
-        self.lens = {}                          # seq_id 存了多少个token
+        self._lens = {}                         # seq_id 存了多少个token
 
     # 分配缓存块
     def _allocate(self,n:int) -> list:
@@ -29,12 +29,12 @@ class BlockManager:
 
     # 回收缓存块
     def _release(self,block_ids):
-        for b in range(block_ids):
+        for b in block_ids:
             if b in self._used:
                 self._used.remove(b)
                 self._free.append(b)
 
-    # 分配序列
+    # 初始化新序列
     def alloc_seq(self,seq_id:int):
         # 登记一个新序列
         if seq_id in self._tables:
@@ -53,7 +53,7 @@ class BlockManager:
             can_allocate(100)          -> 一条新请求要 100 个 token，装得下吗
             can_allocate(1, seq_id=3)  -> 3 号请求再要 1 个 token，装得下吗
         """
-        cur_len = self._lens(seq_id,0) if seq_id is not None else 0
+        cur_len = self._lens.get(seq_id,0) if seq_id is not None else 0
         cur_blk = len(self._tables.get(seq_id,[])) if seq_id is not None else 0
         need = self._blocks_needed(cur_len + n_tokens) - cur_blk
         """
@@ -74,8 +74,8 @@ class BlockManager:
             raise KeyError(f"seq {seq_id} 还没 alloc_seq")
         if n_tokens <= 0:
             return []
-        old_len = self.lens(seq_id)
-        old_blk = self._tables(seq_id)
+        old_len = self._lens[seq_id]
+        old_blk = self._tables[seq_id]
         new_len = old_len + n_tokens
         need = self._blocks_needed(new_len) - len(old_blk)
 
@@ -89,13 +89,13 @@ class BlockManager:
         if seq_id not in self._tables:
             return 
         self._release(self._tables.pop(seq_id))
-        self.lens.pop(seq_id)
+        self._lens.pop(seq_id)
 
     # 单个查询
     def get_block_table(self,seq_id:int) -> list:
         return self._tables[seq_id]
     def get_seq_len(self,seq_id:int) -> int:
-        return self.lens[seq_id]
+        return self._lens[seq_id]
     # 这个序列占用了几个逻辑块
     def num_logical_blocks(self,seq_id:int) -> int:
         return len(self._tables[seq_id])
@@ -107,7 +107,7 @@ class BlockManager:
             块号 = block_table[pos // block_size]
             偏移 = pos % block_size
         """
-        if pos < 0 | pos > self.lens(seq_id):
+        if pos < 0 or pos >= self._lens[seq_id]:
             raise IndexError(f"pos={pos} 超出 seq {seq_id} 的长度 {self._lens[seq_id]}")
         table = self._tables[seq_id]
         block_number = table[pos // self.block_size]
@@ -125,7 +125,7 @@ class BlockManager:
         [2, 0, 0],
         [9, 4, 0]]  这样一个张量
         """
-        max_blk = max((self.num_logical_blocks(seq_id) for seq_id in range(seq_ids)),default=0)
+        max_blk = max((self.num_logical_blocks(seq_id) for seq_id in seq_ids),default=0)
         max_blk = max(max_blk,1)
         out = torch.zeros(len(seq_ids),max_blk,dtype=torch.long)
         for i,s in enumerate(seq_ids):
@@ -134,7 +134,7 @@ class BlockManager:
         return out
     # 返回每条序列的长度
     def batch_lens(self,seq_ids) -> torch.Tensor:
-        return torch.Tensor((self.lens(seq_id) for seq_id in range(seq_ids)),dtype = torch.long)
+        return torch.tensor([self._lens[s] for s in seq_ids],dtype = torch.long)
 
 
     @property
@@ -158,4 +158,3 @@ class BlockManager:
     def __repr__(self):
         return (f"BlockManager(blocks={self.num_blocks}, size={self.block_size}, "
                 f"free={self.num_free}, used={self.num_used}, seqs={self.num_seqs})")
-

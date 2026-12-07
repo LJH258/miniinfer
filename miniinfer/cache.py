@@ -20,13 +20,13 @@ class KVCache:
         # 已经存了多少 token
         self.length = 0
 
-    def write(self, layer_id, start, k_new, v_new):
+    def write(self, layer_id, start, k_new, v_new, seq_id=None):
         """k_new / v_new: [B, L, n_kv_head, head_dim]，当前只支持 B=1"""
         L = k_new.shape[1]                      # 本次写入的 token 数
         self.k[layer_id, start:start + L] = k_new[0]
         self.v[layer_id, start:start + L] = v_new[0]
 
-    def read(self, layer_id, upto):
+    def read(self, layer_id, upto, seq_id=None):
         """取出 [0, upto) 并补回 batch 维 -> [1, upto, n_kv_head, head_dim]"""
         return (self.k[layer_id, :upto][None],
                 self.v[layer_id, :upto][None])
@@ -38,3 +38,7 @@ class KVCache:
     def reset(self):
         # 不需要清零 k/v：读的范围由 upto 决定，旧数据永远不会被读到
         self.length = 0
+
+    # 推进kvcache的长度
+    def advance_to(self,n):
+        self.length = n

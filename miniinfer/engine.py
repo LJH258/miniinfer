@@ -5,12 +5,13 @@ from transformers import AutoTokenizer
 from .model import Qwen3Model
 from .cache import KVCache
 from .sampler import Sampler
-
+from .paged_cache import PagedCache
 
 class Engine:
     """门面：外面只需要 Engine(model_dir).generate(prompt)"""
 
-    def __init__(self, model_dir, max_len=2048, dtype=torch.float32, use_cache=True):
+    def __init__(self, model_dir, max_len=2048, dtype=torch.float32, 
+                 use_cache=True,kv_backend="contiguous",block_size=16):
         self.model = Qwen3Model(model_dir, dtype)
         self.tok = AutoTokenizer.from_pretrained(model_dir)
         self.sampler = Sampler()
@@ -20,15 +21,27 @@ class Engine:
 
         self.max_len = max_len
         self.use_cache = use_cache
+        self.kv_backend = kv_backend
+        self.block_size = block_size
         self.cache = None
         if use_cache:
-            self.cache = KVCache(
-                n_layers=self.model.n_layers,
-                max_len=max_len,
-                n_kv_head=self.model.n_kv_head,
-                head_dim=self.model.head_dim,
-                dtype=dtype,
-            )
+            if self.kv_backend == "contiguous":
+                self.cache = KVCache(
+                    n_layers=self.model.n_layers,
+                    max_len=max_len,
+                    n_kv_head=self.model.n_kv_head,
+                    head_dim=self.model.head_dim,
+                    dtype=dtype,
+                )
+            elif self.kv_backend == "paged":
+                self.cache = PagedCache(
+                    n_layers=self.model.n_layers,
+                    max_len=max_len,
+                    n_kv_head=self.model.n_kv_head,
+                    head_dim=self.model.head_dim,
+                    dtype=dtype,
+                    block_size=block_size,
+                )
 
     @torch.no_grad()
     def generate(self, prompt, max_tokens=64):

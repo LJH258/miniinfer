@@ -1,5 +1,5 @@
 """
-verify.py —— 分 7 级验证 miniinfer（类结构版）
+verify.py —— 分 8 级验证 miniinfer（类结构版）
 
 用法：
     python verify.py                                    # 只跑第 1-2 级（不需要模型）
@@ -14,6 +14,7 @@ verify.py —— 分 7 级验证 miniinfer（类结构版）
     5  完整 forward               需要模型
     6  KV cache 等价性            需要模型  ← 阶段 2 的核心验收
     7  和 HF 逐 token 对比         最慢
+    8  PagedAttention 逐位等价     需要模型  ← 阶段 3(M2) 的核心验收
 """
 
 import argparse
@@ -332,6 +333,65 @@ def check_kv_cache(model, tok, torch, KVCache):
 
 
 # ============================================================
+# 第 8 级：PagedAttention 与连续存储逐位等价
+# ============================================================
+def check_paged_vs_contiguous(model, tok, torch, KVCache, PagedCache,
+                              steps=8, block_size=16, max_len=128):
+    """分页只改"数据存在哪"，不改"数据怎么算"，
+    所以两条路径的 logits 必须【bit 级相同】，不是 allclose。"""
+    ids = tok("你好，请介绍一下你自己", return_tensors="pt").input_ids
+    prompt_len = ids.shape[1]
+
+    def run(cache):
+        logits, toks = [], []
+        with torch.no_grad():
+            lg = model.forward(ids, torch.arange(prompt_len), cache, 0)
+            logits.append(lg[:, -1:, :])
+            cur = lg[:, -1, :].argmax(-1, keepdim=True)
+            toks.append(cur.item())
+            for _ in range(steps - 1):
+                pos = cache.length
+                lg = model.forward(cur, torch.tensor([pos]), cache, pos)
+                logits.append(lg[:, -1:, :])
+                cur = lg[:, -1, :].argmax(-1, keepdim=True)
+                toks.append(cur.item())
+        return torch.cat(logits, dim=1), toks
+
+    lg_c, tok_c = run(KVCache(model.n_layers, max_len, model.n_kv_head, model.head_dim))
+    paged = PagedCache(model.n_layers, max_len, model.n_kv_head, model.head_dim,
+                       block_size=block_size)
+    lg_p, tok_p = run(paged)
+
+    print(f"  prompt {prompt_len} tok，各跑 {steps} 步 decode")
+    if tok_c == tok_p:
+        ok(f"token 序列完全一致：{tok_c[:4]}...")
+    else:
+        bad(f"token 不一致：\n      连续 {tok_c}\n      分页 {tok_p}")
+
+    d = (lg_c - lg_p).abs().max().item()
+    print(f"  logits 最大差 = {d:.3e}   (必须是 0.000e+00)")
+    if d == 0.0:
+        ok("分页与连续【逐位相同】—— gather 与页表映射都正确")
+    elif d < 1e-4:
+        bad(f"差 {d:.3e}：虽然很小但不是 0，说明数据搬运路径有问题")
+    else:
+        bad(f"差 {d:.3e}：页表或 locate 算错了")
+
+    # 显存利用率对照
+    m = paged.block_manager
+    n = m.get_seq_len(0)
+    nb = m.num_logical_blocks(0)
+    u_paged = n / (nb * block_size) if nb else 0.0
+    u_cont = n / max_len
+    print(f"  用了 {nb} 块 × {block_size} = {nb * block_size} 个位置，存了 {n} 个 token")
+    print(f"  分页利用率 {u_paged * 100:.1f}%   连续(max_len={max_len}) {u_cont * 100:.1f}%")
+    if u_cont > 0 and u_paged / u_cont > 1:
+        ok(f"显存利用率提升 {u_paged / u_cont:.1f} 倍")
+    else:
+        bad("分页利用率没有优于连续存储，检查块分配是否正常")
+
+
+# ============================================================
 # 第 7 级：和 HF 逐 token 对比
 # ============================================================
 def check_hf(model, model_dir, torch, max_tokens):
@@ -466,13 +526,22 @@ def main():
         import traceback
         traceback.print_exc()
 
+    stage(8, "PagedAttention 与连续存储逐位等价")
+    try:
+        from miniinfer.paged_cache import PagedCache
+        check_paged_vs_contiguous(model, tok, torch, KVCache, PagedCache)
+    except Exception as e:
+        bad(f"分页检查报错：{type(e).__name__}: {e}")
+        import traceback
+        traceback.print_exc()
+
     print(f"\n{'=' * 64}")
     if _failed:
         print(f"{FAIL} 有 {len(_failed)} 项没过：")
         for f in _failed:
             print(f"   - {f}")
         return 1
-    print(f"{PASS} 七级全部通过")
+    print(f"{PASS} 八级全部通过")
     return 0
 
 

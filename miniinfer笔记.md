@@ -286,3 +286,67 @@ if use_cache:
 ```
 
 会发现，因为这个开销调度比较高，当token数量不多的时候，加速比就不会很明显，再看第二个prompt长度202个token，当token变多的时候，开销调度占总比重就小，加速比就高。
+
+# 第三阶段：
+
+第三阶段的事情主要是实现了Block_Manager 和 PagedCache
+
+BlockManager ：
+
+这个主要做两件事情：
+
+第一个就是物理池块：管理num_blocks个块，给seq分配回收序列扩容
+
+第二个就是做序列到块表的映射
+
+PagedCache：
+
+分页缓存和原来的kvcache实现区别就是：
+
+KVCache    : [n_layers, max_len,     kv_head, head_dim]  一条请求一整段
+
+PagedKVCache : [n_layers, num_blocks, bs, kv_head, head_dim]  按块存 + 页表
+
+之前的请求，都是先默认分配这个max_len，分页的话就需要进行这个block的映射
+
+整体代码编写的时候碰到了两个问题：
+
+第一个就是关于PagedCache的write函数，这里会涉及到一个问题
+
+原来的写法是：
+
+```
+# k_new : [1, L, n_kv_head, head_dim]
+L = k_new.shape[1]    # 本次写入的 token 数
+self.block_manager.append(seq_id,need)
+blk,off = self._locate(seq_id,start,L)
+self.k[layer_id,blk,off] = k_new[0]
+self.v[layer_id,blk,off] = v_new[0]
+```
+
+这个会导致的问题就是：比如在prefill阶段，prompt有4个token，然后经过28层，这样就会申请出（28×4）/block_size这么多块，解决办法就是采用差值来判断是否需要扩容
+
+```
+need = (start + L) - self.block_manager.get_seq_len(seq_id)
+if need > 0:
+    self.block_manager.append(seq_id,need)
+```
+
+第二个问题就是关于这个cache.length长度推进问题：
+
+在之前没有进行这个分页缓存的时候，cache.length的长度是在28轮前向做完之后再手动添加的，但是到了这个pagedkvcache的时候，就不能手动添加，首先第一个原来的无分页情况是针对单请求的，就是我们没有去写seq_id这个参数的，但是pagedkvcache这个是有分那一个seq_id的，而且是存在manager._len[seq_id]里。
+
+解决办法就是实现了一个advance_to这样一样函数，就是在cache.py和pagedkvcache都实现这样的一个函数
+
+在cache.py里面是这样的：
+
+```
+# 推进kvcache的长度
+def advance_to(self,n):
+    self.length = n
+```
+
+在pagedkvcache里面反而只是一个空函数，pagedkvcache真正的长度是有manager来管理的
+
+但是为什么要都实现了，这个就涉及到一个涉及思想的思路了，`advance_to` 的角色：**接口抽象**，两个 cache 都实现 `advance_to`，目的是让 forward 不用关心具体 cache 类型
+

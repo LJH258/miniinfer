@@ -127,7 +127,9 @@ class Qwen3Model:
 
         # 28 层都写完了，才推进游标
         if cache is not None:
-            cache.length = start + input_ids.shape[1]
+            cache.advance_to(start + input_ids.shape[1])
 
         h = rms_norm(h, self.norm, self.eps)
         return h @ self.lm_head.T
+
+        
