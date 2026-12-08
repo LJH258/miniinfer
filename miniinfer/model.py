@@ -22,7 +22,7 @@ class Qwen3Attention:
         self.q_norm = sd[p + "q_norm.weight"]
         self.k_norm = sd[p + "k_norm.weight"]
 
-    def forward(self, h, positions, cache=None, start=0):
+    def forward(self, h, positions, cache=None, start=0,seq_id=0):
         B, L, _ = h.shape
         nq, nkv, hd = self.n_q, self.n_kv, self.head_dim
 
@@ -35,8 +35,8 @@ class Qwen3Attention:
         q, k = apply_rope(q, k, positions, hd, self.theta)
 
         if cache is not None:
-            cache.write(self.layer_id, start, k, v)
-            k_all, v_all = cache.read(self.layer_id, start + L)
+            cache.write(self.layer_id, start, k, v,seq_id)
+            k_all, v_all = cache.read(self.layer_id, start + L,seq_id)
         else:
             k_all, v_all = k, v
 
@@ -58,6 +58,37 @@ class Qwen3Attention:
 
         out = out.transpose(1, 2).reshape(B, L, nq * hd)
         return out @ self.o_proj.T
+
+    def forward_batch_decode(self,h,positions,cache,seq_ids):
+        # 批处理 decode：B 条序列同时走一次前向（每条 L=1）
+        B,L,_ = h.shape
+        assert L==1 ,"forward_batch_decode 只处理 decode（L=1）"
+        nq, nkv, hd = self.n_q, self.n_kv, self.head_dim
+
+        q = (h @ self.q_proj.T).view(B,L,nq,hd)
+        k = (h @ self.k_proj.T).view(B,L,nkv,hd)
+        v = (h @ self.v_proj.T).view(B,L,nkv,hd)
+
+        q = rms_norm(q,self.q_norm,self.eps)
+        k = rms_norm(k,self.k_norm,self.eps)
+        q,k = apply_rope(q,k,positions[:,None],hd,self.theta)
+
+        cache.write_batch(self.layer_id,seq_ids,positions,k,v)
+        k_all,v_all,mask = cache.read_batch(self.layer_id,seq_ids)
+
+        rep = nq // nkv
+        if rep > 1:
+            k_all = k_all.repeat_interleave(rep,dim=2)
+            v_all = v_all.repeat_interleave(rep,dim=2)
+
+        q = q.transpose(1, 2)                # [B, nq, 1, hd]
+        k_all = k_all.transpose(1, 2)        # [B, nq, N, hd]
+        v_all = v_all.transpose(1, 2)
+
+        out = F.scaled_dot_product_attention(q, k_all, v_all, attn_mask=mask)
+        out = out.transpose(1, 2).reshape(B, L, nq * hd)
+        return out @ self.o_proj.T
+
 
 
 class Qwen3MLP:
@@ -82,9 +113,16 @@ class Qwen3DecoderLayer:
         self.self_attn = Qwen3Attention(cfg, sd, layer_id)
         self.mlp = Qwen3MLP(cfg, sd, layer_id)
 
-    def forward(self, h, positions, cache=None, start=0):
+    def forward(self, h, positions, cache=None, start=0,seq_id = 0):
         h = h + self.self_attn.forward(
-            rms_norm(h, self.input_norm, self.eps), positions, cache, start
+            rms_norm(h, self.input_norm, self.eps), positions, cache, start,seq_id
+        )
+        h = h + self.mlp.forward(rms_norm(h, self.post_norm, self.eps))
+        return h
+
+    def forward_batch_decode(self, h, positions, cache, seq_ids):
+        h = h + self.self_attn.forward_batch_decode(
+            rms_norm(h, self.input_norm, self.eps), positions, cache, seq_ids
         )
         h = h + self.mlp.forward(rms_norm(h, self.post_norm, self.eps))
         return h
@@ -120,16 +158,24 @@ class Qwen3Model:
     def head_dim(self):
         return self.cfg["head_dim"]
 
-    def forward(self, input_ids, positions, cache=None, start=0):
+    def forward(self, input_ids, positions, cache=None, start=0,seq_id=0):
         h = self.embed[input_ids]
         for layer in self.layers:
-            h = layer.forward(h, positions, cache, start)
+            h = layer.forward(h, positions, cache, start,seq_id)
 
         # 28 层都写完了，才推进游标
         if cache is not None:
             cache.advance_to(start + input_ids.shape[1])
 
         h = rms_norm(h, self.norm, self.eps)
+        return h @ self.lm_head.T
+
+    def forward_batch_decode(self,input_ids,positions,cache,seq_ids):
+        h = self.embed[input_ids]
+        for layer in self.layers:
+            h = layer.forward_batch_decode(h,positions,cache,seq_ids)
+
+        h = rms_norm(h,self.norm,self.eps)
         return h @ self.lm_head.T
 
         

@@ -28,7 +28,10 @@ class PagedCache:
         blk = torch.tensor([seq_tables[i // bs] for i in range(start,start + L)],dtype = torch.long)
         off = torch.tensor([i % bs for i in range(start,start + L)],dtype = torch.long)
         return blk,off
-
+    
+    # ========================================================
+    # 单条接口：只处理一个seq
+    # ========================================================
     # 写入
     def write(self,layer_id,start,k_new,v_new,seq_id=None):
         seq_id = self.default_seq if seq_id is None else seq_id 
@@ -39,7 +42,7 @@ class PagedCache:
         if need > 0:
             self.block_manager.append(seq_id,need)
         blk,off = self._locate(seq_id,start,L)
-        self.k[layer_id,blk,off] = k_new[0]
+        self.k[layer_id,blk,off] = k_new[0]     # k_new[0]的形状是[L, n_kv_head, head_dim]
         self.v[layer_id,blk,off] = v_new[0]
 
     # 将当前这个seq_id ，layer_id这一层从0到upto的kv都读出来
@@ -62,6 +65,86 @@ class PagedCache:
         kk = self.k[layer_id][tables].reshape(nb*bs,n_kv,head_dim)[:upto]
         vv = self.v[layer_id][tables].reshape(nb*bs,n_kv,head_dim)[:upto]
         return kk[None],vv[None]
+
+    # ========================================================
+    # 批量接口：B 条序列同时 decode（M3 continuous batching 用）
+    # ========================================================
+
+    # 给每一个seq都先预留一个位置 返回[B]
+    def prepare_decode(self,seq_ids):
+        
+        pos = []
+        for seq in seq_ids:
+            seq_len = self.block_manager.get_seq_len(seq)
+            self.block_manager.append(seq,1)        # 让block_manager来判断是否需要分配新块
+            pos.append(seq_len)
+        return torch.tensor(pos,dtype = torch.long)
+
+    # 批量写入
+    def write_batch(self,layer_id,seq_ids,positions,k_new,v_new):
+        # k/v_new : [B,1,n_kv_head,head_dim] positions ：[B] 每个seq当前新token要写入的位置
+        bs = self.block_size
+        blk,off = [],[]
+        for seq,pos in zip(seq_ids,positions.tolist()):
+            b,o = self.block_manager.locate(seq,pos)
+            blk.append(b)
+            off.append(o)
+        blk = torch.tensor(blk,dtype=torch.long)
+        off = torch.tensor(off,dtype=torch.long)
+        """
+        关于这里的self.k[layer_id,blk,off]涉及到pytorch的高级索引
+        首先self.k的形状是shape = (n_layers,num_blocks,block_size,n_kv_head,head_dim)
+        layer_id是一个标量，先把第0维消掉，之后blk和off是一个tensor，大小是len(blk)
+        所以最后这个self.k[layer_id,blk,off]是一个[len(blk),n_kv_head,head_dim]这样的一个结果，并且blk[0]和off[0]是一一对应的
+        """
+        self.k[layer_id,blk,off] = k_new[:,0]       # k_new[:,0]的形状是[B, n_kv_head, head_dim]
+        self.v[layer_id,blk,off] = v_new[:,0]
+
+    # 批量读出 
+    def read_batch(self,layer_id,seq_ids):
+        """
+        这个函数的返回值是(k,v,mask)
+        kv的形状是[B,N,n_kv_head,head_dim] 其中N是这一批序列中的max_len
+        mask [B,1,1,N]
+        上面那个针对单条seq读出有一个upto这个变量，这个更多指得是从0到upto的kv
+        但是因为这里的seq的条数变多，采取的办法就是[B,N,n_kv_head,head_dim]这样的张量
+        """
+        # 先找seq_ids里面的最大值
+        n_kv,hd = self.k.shape[-2],self.k.shape[-1]
+        bs = self.block_size
+        lens = [self.block_manager.get_seq_len(seq) for seq in seq_ids]
+        N = max(lens)
+        nb_max = math.ceil(N / bs)
+
+        # 每一条的页表补齐到nb_max列
+        tables = torch.zeros(len(seq_ids),nb_max,dtype=torch.long)
+        for i,s in enumerate(seq_ids):
+            t = self.block_manager.get_block_table(s)
+            tables[i,:len(t)] = torch.tensor(t,dtype=torch.long)
+
+        # [B,nb_max,n_kv_head,head_dim] -> [B,nb_max * bs,n_kv_head,head_dim] -> [B,N,n_kvhead,head_dim]
+        kk = self.k[layer_id][tables].reshape(len(seq_ids),nb_max*bs,n_kv,hd)[:,:N]
+        vv = self.v[layer_id][tables].reshape(len(seq_ids),nb_max*bs,n_kv,hd)[:,:N]
+
+        # 计算掩码
+        lens_t = torch.tensor(lens,dtype=torch.long)
+        """
+        假设N是10
+        torch.arange(N) = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
+        [None,:]之后变成：[[0,1,2,3,4,5,6,7,8,9]]              # [1, 10]
+        lens_t[:, None]           = [[10],                                # [3, 1]
+                                    [ 2],
+                                    [ 7]]
+        广播比较 [1,10] < [3,1] → [3,10]：
+        就会得到：
+        seq 0: 10 > [0..9]  全 True   [T,T,T,T,T,T,T,T,T,T]
+        seq 1:  2 > [0..9]  前 2 True [T,T,F,F,F,F,F,F,F,F]
+        seq 2:  7 > [0..9]  前 7 True [T,T,T,T,T,T,T,F,F,F]
+        之后再[:,None,None,:]就得到[3,1,1,10]
+        """
+        mask = (torch.arange(N)[None,:] < lens_t[:,None])[:,None,None,:]
+        return kk,vv,mask
+
 
     # ---------- 生命周期 ----------
     def reset(self):
