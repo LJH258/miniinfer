@@ -25,7 +25,7 @@ class Sequence:
 
     @property
     def is_finished(self):
-        return self.status == " finished"
+        return self.status == "finished"
 
     def append_token(self,token_id):
         self.output_ids.append(int(token_id))
@@ -35,4 +35,4 @@ class Sequence:
         self.finish_reason = reason
 
     def __repr__(self):
-        return f"Seq#{self.seq_id}({self.status}, {self.num_generated}/{self.max_tokens})"
+        return f"Seq#{self.seq_id}({self.status}, {self.output_len}/{self.max_token})"

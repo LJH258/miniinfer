@@ -168,7 +168,7 @@ class Qwen3Model:
             cache.advance_to(start + input_ids.shape[1])
 
         h = rms_norm(h, self.norm, self.eps)
-        return h @ self.lm_head.T
+        return h @ self.lm_head.T       # h: [B, L, hidden] → [B, L, vocab]
 
     def forward_batch_decode(self,input_ids,positions,cache,seq_ids):
         h = self.embed[input_ids]
