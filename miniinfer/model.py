@@ -89,6 +89,51 @@ class Qwen3Attention:
         out = out.transpose(1, 2).reshape(B, L, nq * hd)
         return out @ self.o_proj.T
 
+    def forward_batch_prefill(self,h,positions,lens,cache,seq_ids):
+        """ 
+        h:[B,L,n_kv,hd]
+        positions:[B,L]
+        len:list[int] 每条prompts_ids的绝对长度
+        """
+        B,L,_ = h.shape
+        nq, nkv, hd = self.n_q, self.n_kv, self.head_dim
+        q = (h @ self.q_proj.T).view(B,L,nq,hd)
+        k = (h @ self.k_proj.T).view(B,L,nkv,hd)
+        v = (h @ self.v_proj.T).view(B,L,nkv,hd)
+
+        q = rms_norm(q,self.q_norm,self.eps)
+        k = rms_norm(k,self.k_norm,self.eps)
+        q,k = apply_rope(q,k,positions,hd,self.theta)
+
+        cache.write_batch_prefill(self.layer_id,seq_ids,lens,k,v)
+        k_all,v_all,mask_pad = cache.read_batch(self.layer_id,seq_ids)
+
+        rep = nq // nkv
+        if rep > 1:
+            k_all = k_all.repeat_interleave(rep,dim=2)
+            v_all = v_all.repeat_interleave(rep,dim=2)
+
+        """ 
+        掩码加工,对于prefill阶段来说,j<=i
+        mask_pad:[B,1,1,N]
+        假定有3个seq:
+        seq 0: 10 > [0..9]  全 True   [T,T,T,T,T,T,T,T,T,T]
+        seq 1:  2 > [0..9]  前 2 True [T,T,F,F,F,F,F,F,F,F]
+        seq 2:  7 > [0..9]  前 7 True [T,T,T,T,T,T,T,F,F,F]
+        但是这个是decode阶段,预测下一个token是要看到之前所有的token,但是prefill阶段第1个token只能看到第0个token
+        所以来了一个下三角掩码 torch.tril,再与这个mask_pad掩码合并得出最后的掩码矩阵
+        """
+        N = k_all.shape[1]
+        causal = torch.tril(torch.ones(L,N,dtype=torch.bool,device=q.device))
+        mask = causal[None,None] & mask_pad     # [B,1,L,N]
+
+        q = q.transpose(1, 2)                # [B, nq, 1, hd]
+        k_all = k_all.transpose(1, 2)        # [B, nq, N, hd]
+        v_all = v_all.transpose(1, 2)
+
+        out = F.scaled_dot_product_attention(q, k_all, v_all, attn_mask=mask)
+        out = out.transpose(1, 2).reshape(B, L, nq * hd)
+        return out @ self.o_proj.T
 
 
 class Qwen3MLP:
@@ -123,6 +168,13 @@ class Qwen3DecoderLayer:
     def forward_batch_decode(self, h, positions, cache, seq_ids):
         h = h + self.self_attn.forward_batch_decode(
             rms_norm(h, self.input_norm, self.eps), positions, cache, seq_ids
+        )
+        h = h + self.mlp.forward(rms_norm(h, self.post_norm, self.eps))
+        return h
+
+    def forward_batch_prefill(self,h,positions,lens,cache,seq_ids):
+        h = h + self.self_attn.forward_batch_prefill(
+            rms_norm(h, self.input_norm, self.eps), positions,lens, cache, seq_ids
         )
         h = h + self.mlp.forward(rms_norm(h, self.post_norm, self.eps))
         return h
@@ -174,6 +226,14 @@ class Qwen3Model:
         h = self.embed[input_ids]
         for layer in self.layers:
             h = layer.forward_batch_decode(h,positions,cache,seq_ids)
+
+        h = rms_norm(h,self.norm,self.eps)
+        return h @ self.lm_head.T
+
+    def forward_batch_prefill(self,input_ids,positions,lens,cache,seq_ids):
+        h = self.embed[input_ids]
+        for layer in self.layers:
+            h = layer.forward_batch_prefill(h,positions,lens,cache,seq_ids)
 
         h = rms_norm(h,self.norm,self.eps)
         return h @ self.lm_head.T

@@ -67,7 +67,7 @@ class PagedCache:
         return kk[None],vv[None]
 
     # ========================================================
-    # 批量接口：B 条序列同时 decode（M3 continuous batching 用）
+    # 批量接口：B 条序列同时 decode
     # ========================================================
 
     # 给每一个seq都先预留一个位置 返回[B]
@@ -145,6 +145,26 @@ class PagedCache:
         """
         mask = (torch.arange(N)[None,:] < lens_t[:,None])[:,None,None,:]
         return kk,vv,mask
+
+    # 批量prefill写入
+    def write_batch_prefill(self,layer_id,seq_ids,lens,k_new,v_new):
+        """ 
+        lens [B,prompt_len] 每一个seq的prompt长度是多少
+        k_new/v_new: [B,L_max,n_kv,head_dim]
+        """
+        bs = self.block_size
+        n_kv,hd = k_new.shape[-2],k_new.shape[-1]
+        for i,seq in enumerate(seq_ids):
+            L = lens[i]
+            nb = math.ceil(L/bs)
+            t = torch.tensor(self.block_manager.get_block_table(seq)[:nb],dtype=torch.long)
+
+            kk = self.k[layer_id][t].reshape(nb * bs,n_kv,hd)
+            vv = self.v[layer_id][t].reshape(nb * bs,n_kv,hd)
+            kk[:L] = k_new[i,:L]
+            vv[:L] = v_new[i,:L]
+            self.k[layer_id][t] = kk.reshape(nb, bs, n_kv, hd)    # 写回
+            self.v[layer_id][t] = vv.reshape(nb, bs, n_kv, hd)
 
     """这一批序列各自再要 n 个位置，块【加起来】够不够"""
     def can_grow(self, seq_ids, n=1): 

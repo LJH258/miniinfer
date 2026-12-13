@@ -82,21 +82,43 @@ class Engine:
         retired,running,admited = self.scheduler.schedule()
 
         # 处理当前这一步刚刚加入进来的，需要prefill的序列
-        for seq in admited:
-            if seq.output_ids:
-                # seq有output_ids说明是之前被抢占的
-                prefix = (seq.prompt_ids + seq.output_ids)[:-1]
-                do_sample = False
-            else:
-                prefix = seq.prompt_ids
-                do_sample = True
-            ids = torch.tensor([prefix])
-            # 注意：position 长度必须等于 prefix 长度（恢复时 prefix 比 prompt 长）
-            lg = self.model.forward(ids,torch.arange(len(prefix)),self.cache,0,seq.seq_id)   # lg:[1,L,vocab]
-            if do_sample:
-                seq.append_token(lg[0,-1,:].argmax(-1).item())
-                self._check_finish(seq)
+        if admited:
+            # 计算每一条prefill有多长 新的请求 = prompt_len 旧的请求 = prompt_len + 已经生成的 -1 
+            plens = [(s.n_computed if s.output_len else s.prompt_len) for s in admited]
+            max_len = max(plens)
 
+            ids_buf,pos_buf = [],[]
+            for seq,p in zip(admited,plens):
+                tokens = (seq.prompt_ids + seq.output_ids)[:p]
+                need_pad = max_len - p
+                """ 
+                ids_buf很好理解,因为每一个seq的prompt不一样长,需要拼接一下放进去
+                [
+                [10, 20, 30,  0],  # A 补了 1 个 0
+                [40, 50,  0,  0],  # B 补了 2 个 0
+                [60, 70, 80, 90]   # C 本来就是最长，不用补
+                ]类似于这种
+                pos_buf这个是作用于位置编码,原来我们的位置编码直接就是arange(seq_len)，但是现在每一个不一样长，所以也需要填充
+                [
+                [0, 1, 2, 0],  # A 的真实位置是 0,1,2,补位的地方位置随便填 0
+                [0, 1, 0, 0],  # B 的真实位置是 0,1
+                [0, 1, 2, 3]   # C 的真实位置是 0,1,2,3
+                ]
+                """
+                ids_buf.append(tokens + [0] * need_pad) 
+                pos_buf.append(list(range(p)) + [0] * need_pad)
+
+            ids_t = torch.tensor(ids_buf)
+            pos_t = torch.tensor(pos_buf)
+            seq_ids = [s.seq_id for s in admited]
+
+            lg = self.model.forward_batch_prefill(ids_t,pos_t,plens,self.cache,seq_ids)
+
+            for i,seq in enumerate(admited):
+                # 需要判断是否是新请求,只有新请求才采最后一个token
+                if not seq.output_len:
+                    seq.append_token(lg[i,plens[i]-1,:].argmax(-1).item())
+                    self._check_finish(seq)
         
         active = [s for s in running if not s.is_finished]
         # 预检：判断这一批的seq能decode1一个位置嘛
