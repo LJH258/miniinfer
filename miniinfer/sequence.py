@@ -9,6 +9,8 @@ class Sequence:
         self.max_token = max_token
         self.status = "waiting"             # 请求序列状态：waiting / running / finished
         self.finish_reason= None            # 结束原因 eos / max_token
+        self.preempt_count = 0              # 被抢占过几次（防活锁+做指标）
+        self.preempted = False              # 只用于日志
 
     @property
     def prompt_len(self):
@@ -26,6 +28,13 @@ class Sequence:
     @property
     def is_finished(self):
         return self.status == "finished"
+
+    # 计算已经写进KV cache的token数
+    @property
+    def n_computed(self):
+        if not self.output_ids:
+            return 0
+        return len(self.prompt_ids) + len(self.output_ids) -1
 
     def append_token(self,token_id):
         self.output_ids.append(int(token_id))

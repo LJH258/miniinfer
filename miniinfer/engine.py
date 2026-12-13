@@ -27,8 +27,9 @@ class Engine:
         self.block_size = block_size
         self.cache = None
         self.scheduler = None          
-        # 0 号 seq 留给单请求路径（PagedCache.__init__ 里已经 alloc 了），批量从 1 开始
-        self._seq_counter = 1
+        self._seq_counter = 1 # 0 号 seq 留给单请求路径（PagedCache.__init__ 里已经 alloc 了），批量从 1 开始
+        self.num_preemptions = 0
+        self.max_preempt_per_seq = 3 # 每一个seq最多被抢3次
         if use_cache:
             if self.kv_backend == "contiguous":
                 self.cache = KVCache(
@@ -62,6 +63,18 @@ class Engine:
         elif seq.output_ids[-1] in self.eos_ids:
             seq.finish("eos")
 
+    # 抢占动作
+    def _preempt(self,seq):
+        """ 把一条序列踢出running队列：还块 -> 放回waiting队首 """
+        self.cache.free(seq.seq_id)
+        if seq in self.scheduler.running:
+            self.scheduler.running.remove(seq)
+        seq.status = "waiting"
+        seq.preempted = True
+        seq.preempt_count += 1
+        self.scheduler.waiting.insert(0,seq)    # 插入队首
+        self.num_preemptions += 1
+
     @torch.no_grad()
     def step(self):
         """ 推进一步 """
@@ -70,13 +83,35 @@ class Engine:
 
         # 处理当前这一步刚刚加入进来的，需要prefill的序列
         for seq in admited:
-            ids = torch.tensor([seq.prompt_ids])
-            lg = self.model.forward(ids,torch.arange(seq.prompt_len),self.cache,0,seq.seq_id)   # lg:[1,L,vocab]
-            seq.append_token(lg[0,-1,:].argmax(-1).item())
-            self._check_finish(seq)
+            if seq.output_ids:
+                # seq有output_ids说明是之前被抢占的
+                prefix = (seq.prompt_ids + seq.output_ids)[:-1]
+                do_sample = False
+            else:
+                prefix = seq.prompt_ids
+                do_sample = True
+            ids = torch.tensor([prefix])
+            # 注意：position 长度必须等于 prefix 长度（恢复时 prefix 比 prompt 长）
+            lg = self.model.forward(ids,torch.arange(len(prefix)),self.cache,0,seq.seq_id)   # lg:[1,L,vocab]
+            if do_sample:
+                seq.append_token(lg[0,-1,:].argmax(-1).item())
+                self._check_finish(seq)
 
-        # 批量decode
+        
         active = [s for s in running if not s.is_finished]
+        # 预检：判断这一批的seq能decode1一个位置嘛
+        while active:
+            if self.cache.can_grow([seq.seq_id for seq in active]):
+                break
+            victim = active[-1]
+            if victim.preempt_count >= self.max_preempt_per_seq:
+                victim.finish("kv_oom")
+                active.pop()
+                continue
+            active.pop()
+            self._preempt(victim)
+            
+        # 批量decode
         if active:
             seq_ids = [seq.seq_id for seq in active]
             pos = self.cache.prepare_decode(seq_ids) # 给这一批的seq预留位置 pos的形状是[B]

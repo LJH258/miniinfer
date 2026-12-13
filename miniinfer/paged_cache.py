@@ -119,7 +119,8 @@ class PagedCache:
         # 每一条的页表补齐到nb_max列
         tables = torch.zeros(len(seq_ids),nb_max,dtype=torch.long)
         for i,s in enumerate(seq_ids):
-            t = self.block_manager.get_block_table(s)
+            # 注意取前 nb_max 个：准入时按最坏情况预留了块，块表可能比"实际写入所需"更长
+            t = self.block_manager.get_block_table(s)[:nb_max]
             tables[i,:len(t)] = torch.tensor(t,dtype=torch.long)
 
         # [B,nb_max,n_kv_head,head_dim] -> [B,nb_max * bs,n_kv_head,head_dim] -> [B,N,n_kvhead,head_dim]
@@ -145,6 +146,14 @@ class PagedCache:
         mask = (torch.arange(N)[None,:] < lens_t[:,None])[:,None,None,:]
         return kk,vv,mask
 
+    """这一批序列各自再要 n 个位置，块【加起来】够不够"""
+    def can_grow(self, seq_ids, n=1): 
+        mgr = self.block_manager
+        need = 0
+        for sid in seq_ids:
+            need += mgr.blocks_needed(mgr.get_seq_len(sid) + n) \
+                    - mgr.num_logical_blocks(sid)
+        return need <= mgr.num_free
 
     # ---------- 生命周期 ----------
     def reset(self):

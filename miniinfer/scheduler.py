@@ -26,12 +26,16 @@ class Scheduler:
             # running 里已经包含本轮刚准入的（下面会 append），所以只看它
             if len(self.running) >= self.max_num_seqs:
                 break
-            if not self.block_manager.can_allocate(seq.prompt_len):
+            # 真正要 prefill 多长：
+            #   新请求          -> prompt_len
+            #   被抢占后恢复的  -> prompt + 已生成 - 1（= n_computed），比 prompt 长
+            # 按 prompt_len 检查的话，恢复时 prefill 会中途块不够
+            prefill_len = seq.n_computed if seq.output_len else seq.prompt_len
+            if not self.block_manager.can_allocate(prefill_len):
                 break
             self.waiting.remove(seq)
-            # 给当前这个seq预留prefill需要的长度
             self.block_manager.alloc_seq(seq.seq_id)
-            self.block_manager.append(seq.seq_id,seq.prompt_len)
+            self.block_manager.append(seq.seq_id,prefill_len)
             seq.status = "running"
             self.running.append(seq)
             admited.append(seq)

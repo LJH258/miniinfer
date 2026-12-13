@@ -46,6 +46,10 @@ class BlockManager:
     def _blocks_needed(self,n_token:int) -> int:
         return math.ceil(n_token / self.block_size)
 
+    # 公开版本：paged_cache.can_grow 要用
+    def blocks_needed(self,n_token:int) -> int:
+        return self._blocks_needed(n_token)
+
     # 判断是否可以分配（只查不改）
     def can_allocate(self,n_tokens:int,seq_id:int | None = None) -> bool:
         """
@@ -82,6 +86,27 @@ class BlockManager:
         new_ids = self._allocate(need)  # 这一步错了就直接报错返回，不会修改tables和lens的值
         self._tables[seq_id].extend(new_ids)
         self._lens[seq_id] = new_len
+        return new_ids
+
+    # 预留容量（不改已写入长度）
+    def reserve(self,seq_id:int ,n_tokens:int) -> list:
+        """
+        为 seq 预留 n_tokens 的块容量，但【不改变】_lens。
+
+        和 append 的区别：
+            append(n)  表示的"这 n 个 token 已经写进去了"，会推进 _lens
+            reserve(n) 只是"先把块占住，防止跑到一半块不够"
+
+        为什么需要它：准入时如果只按 prompt 预留，多个请求同时长大会在中途把
+        块池吃干，那时 append 抛错 —— 而写路径在中途，没法优雅回退。
+        """
+        if seq_id not in self._tables:
+            raise KeyError(f"seq {seq_id} 还没 alloc_seq")
+        need = self._blocks_needed(n_tokens) - len(self._tables[seq_id])
+        if need <= 0:
+            return []
+        new_ids = self._allocate(need)      # 可能抛错，此时状态未变
+        self._tables[seq_id].extend(new_ids)
         return new_ids
 
     # 序列回收
