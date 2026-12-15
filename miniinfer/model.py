@@ -89,13 +89,13 @@ class Qwen3Attention:
         out = out.transpose(1, 2).reshape(B, L, nq * hd)
         return out @ self.o_proj.T
 
-    def forward_batch_prefill(self,h,positions,lens,cache,seq_ids):
+    def forward_batch_prefill(self,h,positions,lens,starts,cache,seq_ids):
         """ 
         h:[B,L,n_kv,hd]
         positions:[B,L]
         len:list[int] 每条prompts_ids的绝对长度
         """
-        B,L,_ = h.shape
+        B,L,_ = h.shape     # L = 待算后缀，不是全长
         nq, nkv, hd = self.n_q, self.n_kv, self.head_dim
         q = (h @ self.q_proj.T).view(B,L,nq,hd)
         k = (h @ self.k_proj.T).view(B,L,nkv,hd)
@@ -105,7 +105,7 @@ class Qwen3Attention:
         k = rms_norm(k,self.k_norm,self.eps)
         q,k = apply_rope(q,k,positions,hd,self.theta)
 
-        cache.write_batch_prefill(self.layer_id,seq_ids,lens,k,v)
+        cache.write_batch_prefill(self.layer_id,seq_ids,starts,lens,k,v)
         k_all,v_all,mask_pad = cache.read_batch(self.layer_id,seq_ids)
 
         rep = nq // nkv
@@ -123,9 +123,28 @@ class Qwen3Attention:
         但是这个是decode阶段,预测下一个token是要看到之前所有的token,但是prefill阶段第1个token只能看到第0个token
         所以来了一个下三角掩码 torch.tril,再与这个mask_pad掩码合并得出最后的掩码矩阵
         """
+        """ 
+        这个是带有前缀缓存的掩码矩阵
+        假设：
+        某条序列 seq0，命中 1 块前缀 = 16 个 token。
+        后缀要 prefill 5 个 token。
+        那么总长是 16 + 5 = 21
+        q_pos（每个 query 的绝对位置） = [16, 17, 18, 19, 20]       形状 [S, 1] = [5, 1]
+        k_pos（每个 key 的绝对位置）   = [0, 1, 2, ..., 20]         形状 [1, N] = [1, 21]
+        然后这个causal是：
+                            key 绝对位置 j: 0 1 2 ... 15 | 16 17 18 19 20
+        query i=0 (pos=16):          T T T ... T  |  T  F  F  F  F
+        query i=1 (pos=17):          T T T ... T  |  T  T  F  F  F
+        query i=2 (pos=18):          T T T ... T  |  T  T  T  F  F
+        query i=3 (pos=19):          T T T ... T  |  T  T  T  T  F
+        query i=4 (pos=20):          T T T ... T  |  T  T  T  T  T
+        """
         N = k_all.shape[1]
-        causal = torch.tril(torch.ones(L,N,dtype=torch.bool,device=q.device))
-        mask = causal[None,None] & mask_pad     # [B,1,L,N]
+        st_t = torch.tensor(starts,dtype=torch.long).view(B,1,1)    # [B,1,1]   每条序列的起点
+        q_pos = torch.arange(L).view(1,L,1) + st_t                  # [B,L,1]   
+        k_pos = torch.arange(N).view(1,1,N)                         # [1,1,N]
+        causal = k_pos <= q_pos                                     # [B,L,N]
+        mask = causal[:,None,:,:] & mask_pad                        # [B,1,L,N]
 
         q = q.transpose(1, 2)                # [B, nq, 1, hd]
         k_all = k_all.transpose(1, 2)        # [B, nq, N, hd]
@@ -172,9 +191,9 @@ class Qwen3DecoderLayer:
         h = h + self.mlp.forward(rms_norm(h, self.post_norm, self.eps))
         return h
 
-    def forward_batch_prefill(self,h,positions,lens,cache,seq_ids):
+    def forward_batch_prefill(self,h,positions,lens,starts,cache,seq_ids):
         h = h + self.self_attn.forward_batch_prefill(
-            rms_norm(h, self.input_norm, self.eps), positions,lens, cache, seq_ids
+            rms_norm(h, self.input_norm, self.eps), positions,lens,starts, cache, seq_ids
         )
         h = h + self.mlp.forward(rms_norm(h, self.post_norm, self.eps))
         return h
@@ -230,10 +249,10 @@ class Qwen3Model:
         h = rms_norm(h,self.norm,self.eps)
         return h @ self.lm_head.T
 
-    def forward_batch_prefill(self,input_ids,positions,lens,cache,seq_ids):
+    def forward_batch_prefill(self,input_ids,positions,lens,starts,cache,seq_ids):
         h = self.embed[input_ids]
         for layer in self.layers:
-            h = layer.forward_batch_prefill(h,positions,lens,cache,seq_ids)
+            h = layer.forward_batch_prefill(h,positions,lens,starts,cache,seq_ids)
 
         h = rms_norm(h,self.norm,self.eps)
         return h @ self.lm_head.T

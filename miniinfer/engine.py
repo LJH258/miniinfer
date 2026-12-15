@@ -8,12 +8,13 @@ from .sampler import Sampler
 from .paged_cache import PagedCache
 from .scheduler import Scheduler
 from .sequence import Sequence
+from .prefix_cache import PrefixCache
 
 class Engine:
     """门面：外面只需要 Engine(model_dir).generate(prompt)"""
 
     def __init__(self, model_dir, max_len=2048, dtype=torch.float32, 
-                 use_cache=True,kv_backend="contiguous",block_size=16):
+                 use_cache=True,kv_backend="contiguous",block_size=16,prefix_cache=False):
         self.model = Qwen3Model(model_dir, dtype)
         self.tok = AutoTokenizer.from_pretrained(model_dir)
         self.sampler = Sampler()
@@ -49,6 +50,8 @@ class Engine:
                     block_size=block_size,
                 )
                 self.scheduler = Scheduler(self.cache.block_manager, max_num_seqs=8)
+        if prefix_cache and self.cache is not None and kv_backend == "paged":
+            self.cache.block_manager.prefix_cache = PrefixCache(block_size)
 
     # 给每一个请求分配一个全局编号
     def _get_sid(self):
@@ -85,40 +88,51 @@ class Engine:
         if admited:
             # 计算每一条prefill有多长 新的请求 = prompt_len 旧的请求 = prompt_len + 已经生成的 -1 
             plens = [(s.n_computed if s.output_len else s.prompt_len) for s in admited]
-            max_len = max(plens)
+            starts = [s.start_pos for s in admited]     # 每一条前缀缓存命中了多少token
+            sufs = [p - st for p,st in zip(plens,starts)]     # 每一条还需要算多少token
+            Smax = max(sufs)                 # 补齐到后缀最大值
 
             ids_buf,pos_buf = [],[]
-            for seq,p in zip(admited,plens):
-                tokens = (seq.prompt_ids + seq.output_ids)[:p]
-                need_pad = max_len - p
-                """ 
-                ids_buf很好理解,因为每一个seq的prompt不一样长,需要拼接一下放进去
-                [
-                [10, 20, 30,  0],  # A 补了 1 个 0
-                [40, 50,  0,  0],  # B 补了 2 个 0
-                [60, 70, 80, 90]   # C 本来就是最长，不用补
-                ]类似于这种
-                pos_buf这个是作用于位置编码,原来我们的位置编码直接就是arange(seq_len)，但是现在每一个不一样长，所以也需要填充
-                [
-                [0, 1, 2, 0],  # A 的真实位置是 0,1,2,补位的地方位置随便填 0
-                [0, 1, 0, 0],  # B 的真实位置是 0,1
-                [0, 1, 2, 3]   # C 的真实位置是 0,1,2,3
-                ]
-                """
-                ids_buf.append(tokens + [0] * need_pad) 
-                pos_buf.append(list(range(p)) + [0] * need_pad)
+            """ 
+            ids_buf很好理解,因为每一个seq的prompt不一样长,需要拼接一下放进去
+            [
+            [10, 20, 30,  0],  # A 补了 1 个 0
+            [40, 50,  0,  0],  # B 补了 2 个 0
+            [60, 70, 80, 90]   # C 本来就是最长，不用补
+            ]类似于这种
+            pos_buf这个是作用于位置编码,原来我们的位置编码直接就是arange(seq_len)，但是现在每一个不一样长，所以也需要填充
+            [
+            [0, 1, 2, 0],  # A 的真实位置是 0,1,2,补位的地方位置随便填 0
+            [0, 1, 0, 0],  # B 的真实位置是 0,1
+            [0, 1, 2, 3]   # C 的真实位置是 0,1,2,3
+            ]
+            """
+            for seq, p, st, sf in zip(admited, plens, starts, sufs):
+                toks = (seq.prompt_ids + seq.output_ids)[:p]
+                # 原来是全部补齐，toks + [0] * need_pad
+                ids_buf.append(toks[st:] + [0] * (Smax - sf))
+                pos_buf.append(list(range(st, p)) + [0] * (Smax - sf))
 
             ids_t = torch.tensor(ids_buf)
             pos_t = torch.tensor(pos_buf)
             seq_ids = [s.seq_id for s in admited]
 
-            lg = self.model.forward_batch_prefill(ids_t,pos_t,plens,self.cache,seq_ids)
+            # lg 现在是后缀的 logits
+            lg = self.model.forward_batch_prefill(ids_t,pos_t,plens,starts,self.cache,seq_ids)
 
             for i,seq in enumerate(admited):
                 # 需要判断是否是新请求,只有新请求才采最后一个token
                 if not seq.output_len:
-                    seq.append_token(lg[i,plens[i]-1,:].argmax(-1).item())
+                    seq.append_token(lg[i,sufs[i]-1,:].argmax(-1).item())
                     self._check_finish(seq)
+
+            # ★ prefill 完了，把写满的块登记进前缀缓存
+            bm = self.cache.block_manager
+            if bm.prefix_cache is not None:
+                for seq, p in zip(admited, plens):
+                    toks = (seq.prompt_ids + seq.output_ids)[:p]
+                    table = bm.get_block_table(seq.seq_id)
+                    bm.prefix_cache.register(toks, table)
         
         active = [s for s in running if not s.is_finished]
         # 预检：判断这一批的seq能decode1一个位置嘛

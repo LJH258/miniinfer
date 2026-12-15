@@ -136,7 +136,7 @@ class PagedCache:
         lens_t[:, None]           = [[10],                                # [3, 1]
                                     [ 2],
                                     [ 7]]
-        广播比较 [1,10] < [3,1] → [3,10]：
+        广播比较 [1,10] < [3,1] → [3,10]
         就会得到：
         seq 0: 10 > [0..9]  全 True   [T,T,T,T,T,T,T,T,T,T]
         seq 1:  2 > [0..9]  前 2 True [T,T,F,F,F,F,F,F,F,F]
@@ -147,7 +147,7 @@ class PagedCache:
         return kk,vv,mask
 
     # 批量prefill写入
-    def write_batch_prefill(self,layer_id,seq_ids,lens,k_new,v_new):
+    def write_batch_prefill(self,layer_id,seq_ids,starts,lens,k_new,v_new):
         """ 
         lens [B,prompt_len] 每一个seq的prompt长度是多少
         k_new/v_new: [B,L_max,n_kv,head_dim]
@@ -155,14 +155,15 @@ class PagedCache:
         bs = self.block_size
         n_kv,hd = k_new.shape[-2],k_new.shape[-1]
         for i,seq in enumerate(seq_ids):
-            L = lens[i]
+            st,L = starts[i],lens[i]
+            n_new = L - st
             nb = math.ceil(L/bs)
-            t = torch.tensor(self.block_manager.get_block_table(seq)[:nb],dtype=torch.long)
+            t = torch.tensor(self.block_manager.get_block_table(seq),dtype=torch.long)
 
             kk = self.k[layer_id][t].reshape(nb * bs,n_kv,hd)
             vv = self.v[layer_id][t].reshape(nb * bs,n_kv,hd)
-            kk[:L] = k_new[i,:L]
-            vv[:L] = v_new[i,:L]
+            kk[st:L] = k_new[i,:n_new]      # 将k_new从0到n_new写到kkst之后
+            vv[st:L] = v_new[i,:n_new]
             self.k[layer_id][t] = kk.reshape(nb, bs, n_kv, hd)    # 写回
             self.v[layer_id][t] = vv.reshape(nb, bs, n_kv, hd)
 

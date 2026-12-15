@@ -11,6 +11,7 @@ class Sequence:
         self.finish_reason= None            # 结束原因 eos / max_token
         self.preempt_count = 0              # 被抢占过几次（防活锁+做指标）
         self.preempted = False              # 只用于日志
+        self.start_pos = 0                  # prefill从那个位置开始算，前缀缓存命中的长度
 
     @property
     def prompt_len(self):

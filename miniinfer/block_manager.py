@@ -16,22 +16,41 @@ class BlockManager:
         self._used = set()                      # 已借出块号
         self._tables = {}                       # seq_id -> [block_id ...] 序列对应的块号
         self._lens = {}                         # seq_id 存了多少个token
+        self._ref = {}                             # block_id -> 引用次数
+        self.prefix_cache = None
 
     # 分配缓存块
     def _allocate(self,n:int) -> list:
         if n <= 0:
             return []
-        if n > len(self._free):
-            raise RuntimeError(f"块不够：还要 {n} 个，只剩 {len(self._free)} 个")
-        out = [self._free.pop() for _ in range(n)]
-        self._used.update(out)
+        if n > self.num_available():
+            raise RuntimeError(f"块不够：还要 {n} 个，只剩 {self.num_available()} 个")
+        out = []
+        for _ in range(n):
+            if self._free:
+                bid = self._free.pop()
+            else:
+                # 空闲块如果用完了，就从这个前缀缓存块中取
+                if self.prefix_cache is None:
+                    raise RuntimeError(f"块不够：还要 {n} 个，且没有前缀缓存可逐出")
+                bid = self.prefix_cache.evict_one(protected=self._used)
+                if bid is None:
+                    raise RuntimeError(f"块不够：还要 {n} 个，前缀缓存里也没得逐出")
+            out.append(bid)
+            self._ref[bid] = 1
+            self._used.add(bid)
         return out
 
     # 回收缓存块
     def _release(self,block_ids):
         for b in block_ids:
-            if b in self._used:
-                self._used.remove(b)
+            self._ref[b] = self._ref.get(b,1) -1 
+            if self._ref[b] > 0:        # 说明还有其它块在引用，不能删
+                continue
+            self._used.discard(b)
+            self._ref.pop(b,None)
+            # 写满且在前缀缓存里面写过的块，就不放到free
+            if not (self.prefix_cache and self.prefix_cache.has(b)):
                 self._free.append(b)
 
     # 初始化新序列
@@ -42,6 +61,16 @@ class BlockManager:
         self._tables[seq_id] = []
         self._lens[seq_id] = 0
 
+    # 将算好内容的块挂载到一个seq上
+    def attach(self,seq_id,bid):
+        if seq_id not in self._tables:
+            raise KeyError(f"seq {seq_id} 还没 alloc_seq")
+        self._tables[seq_id].append(bid)          # ★ 顺序：按逻辑块号依次 append
+        self._ref[bid] = self._ref.get(bid,0) + 1
+        self._used.add(bid)
+        if bid in self._free:
+            self._free.remove(bid)
+
     # 计算n个token需要多少块
     def _blocks_needed(self,n_token:int) -> int:
         return math.ceil(n_token / self.block_size)
@@ -49,6 +78,13 @@ class BlockManager:
     # 公开版本：paged_cache.can_grow 要用
     def blocks_needed(self,n_token:int) -> int:
         return self._blocks_needed(n_token)
+
+    # 真正可用的块数：free长度 + 登记到前缀缓存中的且已经没有块引用的块
+    def num_available(self) -> int:
+        n = len(self._free)
+        if self.prefix_cache:
+            n += sum(1 for b in self.prefix_cache.inv if self._ref.get(b,0)==0)
+        return n
 
     # 判断是否可以分配（只查不改）
     def can_allocate(self,n_tokens:int,seq_id:int | None = None) -> bool:
@@ -65,7 +101,7 @@ class BlockManager:
         设想一个场景 block_size = 4 当前序列用了2.5块 即cur_len = 10 ,我现在还需要2token，如果直接用n_tokens进去算，就会算出还需要多一个块
         但是事实上，不需要分配新块
         """
-        return need <= len(self._free)
+        return need <= self.num_available()
 
     # 序列扩容
     def append(self,seq_id:int ,n_tokens:int) -> list:
@@ -78,9 +114,9 @@ class BlockManager:
             raise KeyError(f"seq {seq_id} 还没 alloc_seq")
         if n_tokens <= 0:
             return []
-        old_len = self._lens[seq_id]
-        old_blk = self._tables[seq_id]
-        new_len = old_len + n_tokens
+        old_len = self._lens[seq_id]    
+        old_blk = self._tables[seq_id]  
+        new_len = old_len + n_tokens    
         need = self._blocks_needed(new_len) - len(old_blk)
 
         new_ids = self._allocate(need)  # 这一步错了就直接报错返回，不会修改tables和lens的值

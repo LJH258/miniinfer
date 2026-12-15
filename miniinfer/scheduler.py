@@ -33,13 +33,28 @@ class Scheduler:
             #   被抢占后恢复的  -> prompt + 已生成 - 1（= n_computed），比 prompt 长
             # 按 prompt_len 检查的话，恢复时 prefill 会中途块不够
             prefill_len = seq.n_computed if seq.output_len else seq.prompt_len
-            if not self.block_manager.can_allocate(prefill_len):
-                break
             if buget < prefill_len:     # 说明超出了buget的预算
+                break
+            tokens = (seq.prompt_len + seq.output_len)[:prefill_len]
+            # 前缀缓存
+            if self.block_manager.prefix_cache:
+                hits,prefix_tokens = self.block_manager.prefix_cache.match(tokens)
+            else:
+                hits,prefix_tokens = [],0
+            # 需要的块数 - 复用的块数才是真正需要分配的块数
+            need_new = self.block_manager._blocks_needed(prefill_len) - len(hits)
+            if need_new > self.block_manager.num_available():
                 break
             self.waiting.remove(seq)
             self.block_manager.alloc_seq(seq.seq_id)
+            # 将你算出有前缀缓存的块挂载到seq上
+            for bid in hits:
+                self.block_manager.attach(seq.seq_id,bid)
+            """ 
+            这里可以传全长的原因是attach并没有改seq的_len这个属性，只修改了_block这个属性
+            """
             self.block_manager.append(seq.seq_id,prefill_len)
+            seq.start_pos = prefix_tokens
             seq.status = "running"
             self.running.append(seq)
             admited.append(seq)
