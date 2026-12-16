@@ -128,11 +128,9 @@ class BlockManager:
     def reserve(self,seq_id:int ,n_tokens:int) -> list:
         """
         为 seq 预留 n_tokens 的块容量，但【不改变】_lens。
-
         和 append 的区别：
             append(n)  表示的"这 n 个 token 已经写进去了"，会推进 _lens
             reserve(n) 只是"先把块占住，防止跑到一半块不够"
-
         为什么需要它：准入时如果只按 prompt 预留，多个请求同时长大会在中途把
         块池吃干，那时 append 抛错 —— 而写路径在中途，没法优雅回退。
         """

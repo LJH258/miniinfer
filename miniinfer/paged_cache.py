@@ -158,7 +158,12 @@ class PagedCache:
             st,L = starts[i],lens[i]
             n_new = L - st
             nb = math.ceil(L/bs)
-            t = torch.tensor(self.block_manager.get_block_table(seq),dtype=torch.long)
+            """ 
+            原来这里是t = torch.tensor(self.block_manager.get_block_table(seq),dtype=torch.long)
+            原因是引入的chunked prefill之后,在scheduler的admit函数准入这个seq的时候,就会预先把这个seq所需要的所有的prompt的块都预留好
+            但是你每一次可能就forward个chunked_len的长度的token，所以这里需要进行一个切片
+            """
+            t = torch.tensor(self.block_manager.get_block_table(seq)[:nb],dtype=torch.long)
 
             kk = self.k[layer_id][t].reshape(nb * bs,n_kv,hd)
             vv = self.v[layer_id][t].reshape(nb * bs,n_kv,hd)

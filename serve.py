@@ -26,6 +26,8 @@ MODEL_DIR = "./models/Qwen3-0.6B"
 MODEL_NAME = "qwen3-0.6b"
 MAX_LEN = int(os.environ.get("MINIINFER_MAX_LEN", "1024"))
 MAX_NUM_SEQS = int(os.environ.get("MINIINFER_MAX_SEQS", "8"))
+PREFIX_CACHE = os.environ.get("MINIINFER_PREFIX_CACHE", "0") == "1"
+PREFILL_CHUNK = int(os.environ.get("MINIINFER_PREFILL_CHUNK", "256"))
 QUEUE_MAX = 512          # 单个请求最多堆多少 token，防止慢客户端撑爆内存
 
 state = {}
@@ -34,7 +36,8 @@ state = {}
 @asynccontextmanager
 async def lifespan(app):
     # ---------- 启动 ----------
-    llm = Engine(MODEL_DIR, max_len=MAX_LEN, kv_backend="paged", block_size=16)
+    llm = Engine(MODEL_DIR, max_len=MAX_LEN, kv_backend="paged", block_size=16,
+                 prefix_cache=PREFIX_CACHE, prefill_chunk=PREFILL_CHUNK)
     llm.scheduler.max_num_seqs = MAX_NUM_SEQS     # 由环境变量控制，方便扫参
 
     bridge = RequestBridge()

@@ -12,6 +12,8 @@ class Sequence:
         self.preempt_count = 0              # 被抢占过几次（防活锁+做指标）
         self.preempted = False              # 只用于日志
         self.start_pos = 0                  # prefill从那个位置开始算，前缀缓存命中的长度
+        self.prefill_pos = 0                # 已经prefill到哪个位置（chunked使用）
+        self.prefill_end = 0                # prefill到哪里结束
 
     @property
     def prompt_len(self):
@@ -36,6 +38,10 @@ class Sequence:
         if not self.output_ids:
             return 0
         return len(self.prompt_ids) + len(self.output_ids) -1
+
+    @property
+    def is_prefilling(self):
+        return self.prefill_pos < self.prefill_end
 
     def append_token(self,token_id):
         self.output_ids.append(int(token_id))

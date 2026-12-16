@@ -22,7 +22,6 @@ class Scheduler:
 
     def admit(self):
         admited = []
-        buget = self.max_prefill_token
         # list(...) 复制一份再遍历：下面会 remove，直接遍历原列表会漏掉元素
         for seq in list(self.waiting):
             # running 里已经包含本轮刚准入的（下面会 append），所以只看它
@@ -33,12 +32,15 @@ class Scheduler:
             #   被抢占后恢复的  -> prompt + 已生成 - 1（= n_computed），比 prompt 长
             # 按 prompt_len 检查的话，恢复时 prefill 会中途块不够
             prefill_len = seq.n_computed if seq.output_len else seq.prompt_len
-            if buget < prefill_len:     # 说明超出了buget的预算
-                break
-            tokens = (seq.prompt_len + seq.output_len)[:prefill_len]
+            tokens = (seq.prompt_ids + seq.output_ids)[:prefill_len]
             # 前缀缓存
             if self.block_manager.prefix_cache:
                 hits,prefix_tokens = self.block_manager.prefix_cache.match(tokens)
+                # 如果整条 prompt 恰好被整块命中，就没有 token 可算、拿不到 logits。
+                # 所以至少留最后一个块重算（vLLM 也是这么处理的）。
+                if prefix_tokens >= prefill_len and hits:
+                    hits.pop()
+                    prefix_tokens -= self.block_manager.block_size
             else:
                 hits,prefix_tokens = [],0
             # 需要的块数 - 复用的块数才是真正需要分配的块数
@@ -53,12 +55,16 @@ class Scheduler:
             """ 
             这里可以传全长的原因是attach并没有改seq的_len这个属性，只修改了_block这个属性
             """
-            self.block_manager.append(seq.seq_id,prefill_len)
+            # 前缀缓存已经命中的部分已经算好了（已经写到kvcache里面了），就直接扩容就行
+            self.block_manager.append(seq.seq_id,prefix_tokens)
+            # 没命中的就先预留好空间
+            self.block_manager.reserve(seq.seq_id,prefill_len)
             seq.start_pos = prefix_tokens
+            seq.prefill_pos = prefix_tokens
+            seq.prefill_end = prefill_len
             seq.status = "running"
             self.running.append(seq)
             admited.append(seq)
-            buget -= prefill_len
         return admited
 
     def schedule(self):
