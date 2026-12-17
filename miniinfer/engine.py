@@ -15,8 +15,9 @@ class Engine:
 
     def __init__(self, model_dir, max_len=2048, dtype=torch.float32, 
                  use_cache=True,kv_backend="contiguous",block_size=16,
-                 prefix_cache=False,prefill_chunk=256):
-        self.model = Qwen3Model(model_dir, dtype)
+                 prefix_cache=False,prefill_chunk=256,device="cpu"):
+        self.device = torch.device(device)
+        self.model = Qwen3Model(model_dir, dtype, device)
         self.tok = AutoTokenizer.from_pretrained(model_dir)
         self.sampler = Sampler()
 
@@ -41,6 +42,7 @@ class Engine:
                     n_kv_head=self.model.n_kv_head,
                     head_dim=self.model.head_dim,
                     dtype=dtype,
+                    device=device,
                 )
             elif self.kv_backend == "paged":
                 self.cache = PagedCache(
@@ -50,6 +52,7 @@ class Engine:
                     head_dim=self.model.head_dim,
                     dtype=dtype,
                     block_size=block_size,
+                    device=device,
                 )
                 self.scheduler = Scheduler(self.cache.block_manager, max_num_seqs=8)
         if prefix_cache and self.cache is not None and kv_backend == "paged":
@@ -123,8 +126,8 @@ class Engine:
             for seq,take in zip(prefilling,takes):
                 bm.append(seq.seq_id, take)
 
-            ids_t = torch.tensor(ids_buf)
-            pos_t = torch.tensor(pos_buf)
+            ids_t = torch.tensor(ids_buf,device=self.device)
+            pos_t = torch.tensor(pos_buf,device=self.device)
             seq_ids = [s.seq_id for s in prefilling]
 
             # lg 现在是后缀的 logits
@@ -161,7 +164,7 @@ class Engine:
         if active:
             seq_ids = [seq.seq_id for seq in active]
             pos = self.cache.prepare_decode(seq_ids) # 给这一批的seq预留位置 pos的形状是[B]
-            x = torch.tensor([[s.last_token] for s in active])  # [B,1]，B 条序列各一个 token
+            x = torch.tensor([[s.last_token] for s in active],device=self.device)  # [B,1]，B 条序列各一个 token
             lg = self.model.forward_batch_decode(x,pos,self.cache,seq_ids)
             for i,seq in enumerate(active):
                 seq.append_token(lg[i,-1,:].argmax(-1).item())
@@ -205,7 +208,7 @@ class Engine:
 
     @torch.no_grad()
     def generate(self, prompt, max_tokens=64):
-        ids = self.tok(prompt, return_tensors="pt").input_ids
+        ids = self.tok(prompt, return_tensors="pt").input_ids.to(self.device)
         prompt_len = ids.shape[1]
         if prompt_len + max_tokens > self.max_len:
             raise ValueError(f"prompt+max_tokens 超过 max_len({self.max_len})")
@@ -216,7 +219,7 @@ class Engine:
         if self.use_cache:
             # ---- prefill ----
             self.cache.reset()
-            logits = self.model.forward(ids, torch.arange(prompt_len), self.cache, 0)
+            logits = self.model.forward(ids, torch.arange(prompt_len,device=self.device), self.cache, 0)
             ttft = time.time() - t0
 
             cur = self.sampler(logits[:, -1, :])
@@ -228,7 +231,7 @@ class Engine:
                     break
                 pos = self.cache.length                     # 绝对位置
                 logits = self.model.forward(
-                    cur, torch.tensor([pos]), self.cache, pos
+                    cur, torch.tensor([pos],device=self.device), self.cache, pos
                 )
                 cur = self.sampler(logits[:, -1, :])
                 out_ids.append(cur.item())
@@ -236,7 +239,7 @@ class Engine:
             # ---- 对照：每步全量重算 ----
             cur_ids = ids
             for _ in range(max_tokens):
-                logits = self.model.forward(cur_ids, torch.arange(cur_ids.shape[1]))
+                logits = self.model.forward(cur_ids, torch.arange(cur_ids.shape[1],device=self.device))
                 nxt = self.sampler(logits[:, -1, :])
                 cur_ids = torch.cat([cur_ids, nxt], dim=1)
                 out_ids.append(nxt.item())

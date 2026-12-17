@@ -28,6 +28,9 @@ MAX_LEN = int(os.environ.get("MINIINFER_MAX_LEN", "1024"))
 MAX_NUM_SEQS = int(os.environ.get("MINIINFER_MAX_SEQS", "8"))
 PREFIX_CACHE = os.environ.get("MINIINFER_PREFIX_CACHE", "0") == "1"
 PREFILL_CHUNK = int(os.environ.get("MINIINFER_PREFILL_CHUNK", "256"))
+# cuda 时默认用 bf16：指数范围和 fp32 一样，不会像 fp16 那样溢出；Ampere(sm_86) 原生支持
+DEVICE = os.environ.get("MINIINFER_DEVICE", "cpu")
+DTYPE = torch.bfloat16 if DEVICE.startswith("cuda") else torch.float32
 QUEUE_MAX = 512          # 单个请求最多堆多少 token，防止慢客户端撑爆内存
 
 state = {}
@@ -37,7 +40,8 @@ state = {}
 async def lifespan(app):
     # ---------- 启动 ----------
     llm = Engine(MODEL_DIR, max_len=MAX_LEN, kv_backend="paged", block_size=16,
-                 prefix_cache=PREFIX_CACHE, prefill_chunk=PREFILL_CHUNK)
+                 prefix_cache=PREFIX_CACHE, prefill_chunk=PREFILL_CHUNK,
+                 dtype=DTYPE, device=DEVICE)
     llm.scheduler.max_num_seqs = MAX_NUM_SEQS     # 由环境变量控制，方便扫参
 
     bridge = RequestBridge()
@@ -54,7 +58,8 @@ async def lifespan(app):
 
     state.update(llm=llm, bridge=bridge, loop_thread=loop_thread)
     print(f"[serve] ready: {MODEL_NAME}, blocks={llm.cache.block_manager.num_blocks}, "
-          f"max_num_seqs={llm.scheduler.max_num_seqs}")
+          f"max_num_seqs={llm.scheduler.max_num_seqs}, "
+          f"device={DEVICE}, dtype={str(DTYPE).split('.')[-1]}")
 
     yield
 

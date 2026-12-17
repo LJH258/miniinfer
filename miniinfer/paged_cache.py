@@ -10,23 +10,34 @@ PagedKVCache : [n_layers, num_blocks, bs, kv_head, head_dim]   按块存 + 页�
 之前的请求，都是先默认分配这个max_len，分页的话就需要进行这个block的映射
 """
 class PagedCache:
-    def __init__(self,n_layers,max_len,n_kv_head,head_dim,dtype=torch.float32,block_size=16,default_seq=0):
+    def __init__(self,n_layers,max_len,n_kv_head,head_dim,dtype=torch.float32,block_size=16,default_seq=0,device="cpu"):
         self.block_size = block_size
         self.default_seq = default_seq
+        self.device = torch.device(device)
         num_blocks = math.ceil(max_len/self.block_size)
 
         self.block_manager = BlockManager(num_blocks,block_size)
         self.block_manager.alloc_seq(default_seq)
         shape = (n_layers,num_blocks,block_size,n_kv_head,head_dim)
-        self.k = torch.zeros(shape,dtype=dtype)
-        self.v = torch.zeros(shape,dtype=dtype)
+        self.k = torch.zeros(shape,dtype=dtype,device=self.device)
+        self.v = torch.zeros(shape,dtype=dtype,device=self.device)
+        # prepare_decode 里算好的「这一步要写的物理位置」，28 层复用
+        self._dec_blk = None
+        self._dec_off = None
+
+    def _t(self,data,dtype=torch.long):
+        """把 python 里的索引数据变成和 KV 同设备的张量
+
+        所有「拿去索引或参与运算」的张量都必须走这里，否则 GPU 上会 device mismatch
+        """
+        return torch.tensor(data,dtype=dtype,device=self.device)
 
     # 逻辑位置 -> (块号，块内偏移)  判断当前seq中L个token占的块和偏移
     def _locate(self,seq_id,start,L):
         bs = self.block_size
         seq_tables = self.block_manager.get_block_table(seq_id)
-        blk = torch.tensor([seq_tables[i // bs] for i in range(start,start + L)],dtype = torch.long)
-        off = torch.tensor([i % bs for i in range(start,start + L)],dtype = torch.long)
+        blk = self._t([seq_tables[i // bs] for i in range(start,start + L)])
+        off = self._t([i % bs for i in range(start,start + L)])
         return blk,off
     
     # ========================================================
@@ -50,12 +61,12 @@ class PagedCache:
         seq_id = self.default_seq if seq_id is None else seq_id
         n_kv,head_dim = self.k.shape[-2],self.k.shape[-1]
         if upto == 0:
-            z = torch.zeros(1,0,n_kv,head_dim,dtype=self.k.dtype)
+            z = torch.zeros(1,0,n_kv,head_dim,dtype=self.k.dtype,device=self.device)
             return z,z
         bs = self.block_size
         nb = math.ceil(upto / bs)
         seq_tables = self.block_manager.get_block_table(seq_id)[:nb]
-        tables = torch.tensor(seq_tables,dtype=torch.long)
+        tables = self._t(seq_tables)
         """
         self.k[layer_id] 取某一层 -> [num_blocks,bs,n_kv,hd]
         self.k[layer_id][tables] -> [ns,bs,n_kv,hd] 就如果tables的值是753，那这个第0维的值就是753
@@ -73,24 +84,25 @@ class PagedCache:
     # 给每一个seq都先预留一个位置 返回[B]
     def prepare_decode(self,seq_ids):
         
-        pos = []
+        pos,blk,off = [],[],[]
         for seq in seq_ids:
             seq_len = self.block_manager.get_seq_len(seq)
             self.block_manager.append(seq,1)        # 让block_manager来判断是否需要分配新块
+            b,o = self.block_manager.locate(seq,seq_len)
             pos.append(seq_len)
-        return torch.tensor(pos,dtype = torch.long)
+            blk.append(b)
+            off.append(o)
+        # 这一步要写的物理位置只算一次，28 层复用。
+        # 否则 write_batch 每层都要 positions.tolist()，一步就是 28 次 GPU→CPU 同步
+        self._dec_blk = self._t(blk)
+        self._dec_off = self._t(off)
+        return self._t(pos)
 
     # 批量写入
     def write_batch(self,layer_id,seq_ids,positions,k_new,v_new):
         # k/v_new : [B,1,n_kv_head,head_dim] positions ：[B] 每个seq当前新token要写入的位置
-        bs = self.block_size
-        blk,off = [],[]
-        for seq,pos in zip(seq_ids,positions.tolist()):
-            b,o = self.block_manager.locate(seq,pos)
-            blk.append(b)
-            off.append(o)
-        blk = torch.tensor(blk,dtype=torch.long)
-        off = torch.tensor(off,dtype=torch.long)
+        # 物理位置在 prepare_decode 里已经算好（每步一次），这里直接复用
+        blk,off = self._dec_blk,self._dec_off
         """
         关于这里的self.k[layer_id,blk,off]涉及到pytorch的高级索引
         首先self.k的形状是shape = (n_layers,num_blocks,block_size,n_kv_head,head_dim)
@@ -117,18 +129,18 @@ class PagedCache:
         nb_max = math.ceil(N / bs)
 
         # 每一条的页表补齐到nb_max列
-        tables = torch.zeros(len(seq_ids),nb_max,dtype=torch.long)
+        tables = torch.zeros(len(seq_ids),nb_max,dtype=torch.long,device=self.device)
         for i,s in enumerate(seq_ids):
             # 注意取前 nb_max 个：准入时按最坏情况预留了块，块表可能比"实际写入所需"更长
             t = self.block_manager.get_block_table(s)[:nb_max]
-            tables[i,:len(t)] = torch.tensor(t,dtype=torch.long)
+            tables[i,:len(t)] = self._t(t)
 
         # [B,nb_max,n_kv_head,head_dim] -> [B,nb_max * bs,n_kv_head,head_dim] -> [B,N,n_kvhead,head_dim]
         kk = self.k[layer_id][tables].reshape(len(seq_ids),nb_max*bs,n_kv,hd)[:,:N]
         vv = self.v[layer_id][tables].reshape(len(seq_ids),nb_max*bs,n_kv,hd)[:,:N]
 
         # 计算掩码
-        lens_t = torch.tensor(lens,dtype=torch.long)
+        lens_t = self._t(lens)
         """
         假设N是10
         torch.arange(N) = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
@@ -143,7 +155,7 @@ class PagedCache:
         seq 2:  7 > [0..9]  前 7 True [T,T,T,T,T,T,T,F,F,F]
         之后再[:,None,None,:]就得到[3,1,1,10]
         """
-        mask = (torch.arange(N)[None,:] < lens_t[:,None])[:,None,None,:]
+        mask = (torch.arange(N,device=self.device)[None,:] < lens_t[:,None])[:,None,None,:]
         return kk,vv,mask
 
     # 批量prefill写入
@@ -163,7 +175,7 @@ class PagedCache:
             原因是引入的chunked prefill之后,在scheduler的admit函数准入这个seq的时候,就会预先把这个seq所需要的所有的prompt的块都预留好
             但是你每一次可能就forward个chunked_len的长度的token，所以这里需要进行一个切片
             """
-            t = torch.tensor(self.block_manager.get_block_table(seq)[:nb],dtype=torch.long)
+            t = self._t(self.block_manager.get_block_table(seq)[:nb])
 
             kk = self.k[layer_id][t].reshape(nb * bs,n_kv,hd)
             vv = self.v[layer_id][t].reshape(nb * bs,n_kv,hd)

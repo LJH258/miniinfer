@@ -10,12 +10,14 @@ import torch
 
 
 class KVCache:
-    def __init__(self, n_layers, max_len, n_kv_head, head_dim, dtype=torch.float32):
+    def __init__(self, n_layers, max_len, n_kv_head, head_dim, dtype=torch.float32,
+                 device="cpu"):
+        self.device = torch.device(device)
         # 形状 [层数, 最大长度, kv头数, 每头维度]
         # 注意是 kv_head(8) 不是 q_head(16)：GQA 的复制在读出来之后才做
         shape = (n_layers, max_len, n_kv_head, head_dim)
-        self.k = torch.zeros(shape, dtype=dtype)
-        self.v = torch.zeros(shape, dtype=dtype)
+        self.k = torch.zeros(shape, dtype=dtype, device=self.device)
+        self.v = torch.zeros(shape, dtype=dtype, device=self.device)
 
         # 已经存了多少 token
         self.length = 0

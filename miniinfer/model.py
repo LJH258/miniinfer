@@ -140,9 +140,9 @@ class Qwen3Attention:
         query i=4 (pos=20):          T T T ... T  |  T  T  T  T  T
         """
         N = k_all.shape[1]
-        st_t = torch.tensor(starts,dtype=torch.long).view(B,1,1)    # [B,1,1]   每条序列的起点
-        q_pos = torch.arange(L).view(1,L,1) + st_t                  # [B,L,1]   
-        k_pos = torch.arange(N).view(1,1,N)                         # [1,1,N]
+        st_t = torch.tensor(starts,dtype=torch.long,device=q.device).view(B,1,1)    # [B,1,1]   每条序列的起点
+        q_pos = torch.arange(L,device=q.device).view(1,L,1) + st_t                  # [B,L,1]   
+        k_pos = torch.arange(N,device=q.device).view(1,1,N)                         # [1,1,N]
         causal = k_pos <= q_pos                                     # [B,L,N]
         mask = causal[:,None,:,:] & mask_pad                        # [B,1,L,N]
 
@@ -200,9 +200,10 @@ class Qwen3DecoderLayer:
 
 
 class Qwen3Model:
-    def __init__(self, model_dir, dtype=torch.float32):
+    def __init__(self, model_dir, dtype=torch.float32, device="cpu"):
         self.cfg = load_config(model_dir)
-        sd = load_weights(model_dir, dtype)
+        self.device = torch.device(device)
+        sd = load_weights(model_dir, dtype, device)
         cfg = self.cfg
 
         self.eps = cfg["rms_norm_eps"]
