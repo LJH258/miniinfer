@@ -17,7 +17,7 @@ class Engine:
                  use_cache=True,kv_backend="contiguous",block_size=16,
                  prefix_cache=False,prefill_chunk=256,device="cpu"):
         self.device = torch.device(device)
-        self.model = Qwen3Model(model_dir, dtype, device)
+        self.model = Qwen3Model(model_dir, dtype, device,rope_max_len=max_len)
         self.tok = AutoTokenizer.from_pretrained(model_dir)
         self.sampler = Sampler()
 

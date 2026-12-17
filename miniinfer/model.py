@@ -1,9 +1,8 @@
 import torch
 import torch.nn.functional as F
 
-from .ops import rms_norm, apply_rope
 from .loader import load_config, load_weights
-
+from .ops import rms_norm, apply_rope, build_rope_tables
 
 class Qwen3Attention:
     def __init__(self, cfg, sd, layer_id):
@@ -21,6 +20,8 @@ class Qwen3Attention:
         self.o_proj = sd[p + "o_proj.weight"]
         self.q_norm = sd[p + "q_norm.weight"]
         self.k_norm = sd[p + "k_norm.weight"]
+        self.rope_cos = None      # 由 Qwen3Model 统一建表后赋值，所有层共用
+        self.rope_sin = None
 
     def forward(self, h, positions, cache=None, start=0,seq_id=0):
         B, L, _ = h.shape
@@ -32,7 +33,7 @@ class Qwen3Attention:
 
         q = rms_norm(q, self.q_norm, self.eps)
         k = rms_norm(k, self.k_norm, self.eps)
-        q, k = apply_rope(q, k, positions, hd, self.theta)
+        q, k = apply_rope(q, k, positions, hd, self.theta, self.rope_cos, self.rope_sin)
 
         if cache is not None:
             cache.write(self.layer_id, start, k, v,seq_id)
@@ -71,7 +72,7 @@ class Qwen3Attention:
 
         q = rms_norm(q,self.q_norm,self.eps)
         k = rms_norm(k,self.k_norm,self.eps)
-        q,k = apply_rope(q,k,positions[:,None],hd,self.theta)
+        q,k = apply_rope(q,k,positions[:,None],hd,self.theta,self.rope_cos,self.rope_sin)
 
         cache.write_batch(self.layer_id,seq_ids,positions,k,v)
         k_all,v_all,mask = cache.read_batch(self.layer_id,seq_ids)
@@ -103,7 +104,7 @@ class Qwen3Attention:
 
         q = rms_norm(q,self.q_norm,self.eps)
         k = rms_norm(k,self.k_norm,self.eps)
-        q,k = apply_rope(q,k,positions,hd,self.theta)
+        q,k = apply_rope(q,k,positions,hd,self.theta,self.rope_cos,self.rope_sin)
 
         cache.write_batch_prefill(self.layer_id,seq_ids,starts,lens,k,v)
         k_all,v_all,mask_pad = cache.read_batch(self.layer_id,seq_ids)
@@ -200,7 +201,7 @@ class Qwen3DecoderLayer:
 
 
 class Qwen3Model:
-    def __init__(self, model_dir, dtype=torch.float32, device="cpu"):
+    def __init__(self, model_dir, dtype=torch.float32, device="cpu",rope_max_len=2048):
         self.cfg = load_config(model_dir)
         self.device = torch.device(device)
         sd = load_weights(model_dir, dtype, device)
@@ -212,7 +213,14 @@ class Qwen3Model:
             Qwen3DecoderLayer(cfg, sd, i) for i in range(cfg["num_hidden_layers"])
         ]
         self.norm = sd["model.norm.weight"]
-
+        # RoPE 表只算一次，28 层共用（显存：max_len × head_dim × 2 × 2 字节，2048 时约 1 MB）
+        self.rope_cos, self.rope_sin = build_rope_tables(
+            cfg["head_dim"], cfg["rope_theta"], rope_max_len, dtype, self.device
+        )
+        for layer in self.layers:
+            layer.self_attn.rope_cos = self.rope_cos
+            layer.self_attn.rope_sin = self.rope_sin
+        
         if cfg.get("tie_word_embeddings", False):
             self.lm_head = self.embed          # 复用词嵌入，不单独占内存
         else:
