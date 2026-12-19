@@ -15,7 +15,7 @@ class Engine:
 
     def __init__(self, model_dir, max_len=2048, dtype=torch.float32, 
                  use_cache=True,kv_backend="contiguous",block_size=16,
-                 prefix_cache=False,prefill_chunk=256,device="cpu"):
+                 prefix_cache=False,prefill_chunk=256,device="cpu",use_cuda_graph=False):
         self.device = torch.device(device)
         self.model = Qwen3Model(model_dir, dtype, device,rope_max_len=max_len)
         self.tok = AutoTokenizer.from_pretrained(model_dir)
@@ -34,6 +34,7 @@ class Engine:
         self.num_preemptions = 0
         self.max_preempt_per_seq = 3 # 每一个seq最多被抢3次
         self.prefill_chunk = prefill_chunk
+        self.graph_runner = None 
         if use_cache:
             if self.kv_backend == "contiguous":
                 self.cache = KVCache(
@@ -57,6 +58,10 @@ class Engine:
                 self.scheduler = Scheduler(self.cache.block_manager, max_num_seqs=8)
         if prefix_cache and self.cache is not None and kv_backend == "paged":
             self.cache.block_manager.prefix_cache = PrefixCache(block_size)
+        # ★ 必须放在 self.cache 创建之后
+        if use_cuda_graph and self.cache is not None and device != "cpu" and kv_backend == "paged":
+            from .cuda_graph import DecodeGraphRunner
+            self.graph_runner = DecodeGraphRunner(self.model, self.cache)
 
     # 给每一个请求分配一个全局编号
     def _get_sid(self):
@@ -149,6 +154,8 @@ class Engine:
         
         active = [s for s in running if (not s.is_finished) and (not s.is_prefilling)]
         # 预检：判断这一批的seq能decode1一个位置嘛
+        # 在真正进入批量 decode 之前，先确认块池里的物理块够不够这一批序列各长 1 个 token，
+        # 因为是批量的原因，如果说这一批的一部分可以decode生成，下一部分不行，那就很难回退了
         while active:
             if self.cache.can_grow([seq.seq_id for seq in active]):
                 break
@@ -163,11 +170,18 @@ class Engine:
         # 批量decode
         if active:
             seq_ids = [seq.seq_id for seq in active]
-            pos = self.cache.prepare_decode(seq_ids) # 给这一批的seq预留位置 pos的形状是[B]
-            x = torch.tensor([[s.last_token] for s in active],device=self.device)  # [B,1]，B 条序列各一个 token
-            lg = self.model.forward_batch_decode(x,pos,self.cache,seq_ids)
+            if self.graph_runner is not None and len(active) <= 32:
+                pos,blk,off = self.cache.compute_decode_positions(seq_ids)
+                lens = [bm.get_seq_len(sid) for sid in seq_ids]
+                tables = [bm.get_block_table(sid) for sid in seq_ids]
+                x = [s.last_token for s in active]
+                logits = self.graph_runner.run(x,pos,blk,off,tables,lens)
+            else:
+                pos = self.cache.prepare_decode(seq_ids) # 给这一批的seq预留位置 pos的形状是[B]
+                x = torch.tensor([[s.last_token] for s in active],device=self.device)  # [B,1]，B 条序列各一个 token
+                logits = self.model.forward_batch_decode(x,pos,self.cache,seq_ids)
             for i,seq in enumerate(active):
-                seq.append_token(lg[i,-1,:].argmax(-1).item())
+                seq.append_token(logits[i,-1,:].argmax(-1).item())
                 self._check_finish(seq)
 
         return admited, active, retired

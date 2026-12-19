@@ -18,12 +18,17 @@ class PagedCache:
 
         self.block_manager = BlockManager(num_blocks,block_size)
         self.block_manager.alloc_seq(default_seq)
-        shape = (n_layers,num_blocks,block_size,n_kv_head,head_dim)
+        # 多留一块 scratch 块（索引 num_blocks），只给 CUDA Graph 的 padding 行写 KV 用。
+        # 不能让 padding 行写 block 0 —— 那可能正好属于某条真实序列（块是从池尾分配的）。
+        self.scratch_block = num_blocks
+        shape = (n_layers,num_blocks+1,block_size,n_kv_head,head_dim)
         self.k = torch.zeros(shape,dtype=dtype,device=self.device)
         self.v = torch.zeros(shape,dtype=dtype,device=self.device)
         # prepare_decode 里算好的「这一步要写的物理位置」，28 层复用
         self._dec_blk = None
         self._dec_off = None
+        # 静态模式（CUDA Graph capture 时用）: (tables, lens, N)；正常模式为 None
+        self._graph_static = None
 
     def _t(self,data,dtype=torch.long):
         """把 python 里的索引数据变成和 KV 同设备的张量
@@ -98,6 +103,18 @@ class PagedCache:
         self._dec_off = self._t(off)
         return self._t(pos)
 
+    # 纯 Python 版：只算 pos/blk/off，不建 GPU 张量（CUDA Graph 路径用，图内不能有 H2D 拷贝）
+    def compute_decode_positions(self,seq_ids):
+        pos,blk,off = [],[],[]
+        for seq in seq_ids:
+            seq_len = self.block_manager.get_seq_len(seq)
+            self.block_manager.append(seq,1)
+            b,o = self.block_manager.locate(seq,seq_len)
+            pos.append(seq_len)
+            blk.append(b)
+            off.append(o)
+        return pos,blk,off
+
     # 批量写入
     def write_batch(self,layer_id,seq_ids,positions,k_new,v_new):
         # k/v_new : [B,1,n_kv_head,head_dim] positions ：[B] 每个seq当前新token要写入的位置
@@ -114,6 +131,10 @@ class PagedCache:
 
     # 批量读出 
     def read_batch(self,layer_id,seq_ids):
+        # 静态模式（CUDA Graph capture 中）：用预分配好的 tables/lens/N，不建任何 tensor
+        if self._graph_static is not None:
+            tables,lens,N = self._graph_static
+            return self.read_batch_static(layer_id,tables,lens,N)
         """
         这个函数的返回值是(k,v,mask)
         kv的形状是[B,N,n_kv_head,head_dim] 其中N是这一批序列中的max_len
@@ -157,6 +178,16 @@ class PagedCache:
         """
         mask = (torch.arange(N,device=self.device)[None,:] < lens_t[:,None])[:,None,None,:]
         return kk,vv,mask
+
+    # 静态处理
+    def read_batch_static(self,layer_id,tables,lens,N):
+        n_kv,hd = self.k.shape[-2],self.k.shape[-1]
+        bs = self.block_size
+        B,nb = tables.shape
+        kk = self.k[layer_id][tables].reshape(B,nb*bs,n_kv,hd)[:,:N]
+        vv = self.v[layer_id][tables].reshape(B,nb*bs,n_kv,hd)[:,:N]
+        mask = (torch.arange(N, device=self.device)[None,:] < lens[:,None])[:,None,None,:]
+        return kk, vv, mask
 
     # 批量prefill写入
     def write_batch_prefill(self,layer_id,seq_ids,starts,lens,k_new,v_new):
